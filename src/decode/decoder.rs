@@ -2,7 +2,7 @@ use super::bit_reader::BitReader;
 use super::compressed_block::CompressedStatus;
 use super::compressed_metablock::{CompressedMetaBlockDecoder, CompressedMetaBlockError};
 use super::distance::RecentDistances;
-use super::history::History;
+use super::history::{History, Output};
 use super::metablock_header::{MetaBlockHeaderDecoder, MetaBlockHeaderError, MetaBlockKind};
 use super::stream_header::{StreamHeaderDecoder, StreamHeaderError};
 
@@ -82,6 +82,17 @@ impl Decoder {
         input: &[u8],
         output: &mut [u8],
     ) -> Result<ProcessResult, DecodeError> {
+        let result = self.run(input, output)?;
+        if let Some(history) = &mut self.history {
+            history.commit(
+                &output[..result.produced],
+                result.status == ProcessStatus::Done,
+            );
+        }
+        Ok(result)
+    }
+
+    fn run(&mut self, input: &[u8], output: &mut [u8]) -> Result<ProcessResult, DecodeError> {
         let mut input_cursor = 0;
         let mut output_cursor = 0;
 
@@ -142,10 +153,14 @@ impl Decoder {
                             &mut self.reader,
                             input,
                             &mut input_cursor,
-                            &mut output[output_cursor..],
-                            self.history
-                                .as_mut()
-                                .expect("history is initialized after the stream header"),
+                            Output {
+                                bytes: output,
+                                start: output_cursor,
+                                history: self
+                                    .history
+                                    .as_ref()
+                                    .expect("stream header initializes history"),
+                            },
                             &mut self.recent_distances,
                         )?;
                     output_cursor += progress.produced;
@@ -207,10 +222,6 @@ impl Decoder {
                     let output_end = output_cursor + count;
                     let bytes = &input[input_cursor..input_end];
                     output[output_cursor..output_end].copy_from_slice(bytes);
-                    self.history
-                        .as_mut()
-                        .expect("history is initialized after the stream header")
-                        .push_slice(bytes);
                     input_cursor = input_end;
                     output_cursor = output_end;
                     self.phase = Phase::Uncompressed {

@@ -20,10 +20,15 @@ fn bulk_history_matches_bytewise_reference_across_wraps() {
             literals.push(next_u32(&mut state) as u8);
         }
 
-        history.push_slice(&literals);
+        // Split the literal run between retained history and the current
+        // output. Matches can span both regions and then overlap themselves.
+        let split = next_u32(&mut state) as usize % (literal_len + 1);
+        history.commit(&literals[..split], false);
+        let prefix = &literals[split..];
         model.extend_from_slice(&literals);
 
-        let max_distance = history.max_backward_distance();
+        let max_distance = history.distance_limit(prefix.len());
+        assert_eq!(max_distance, model.len().min(1008));
         let distance = 1 + next_u32(&mut state) as usize % max_distance;
         let count = 1 + next_u32(&mut state) as usize % 2048;
         let output_len = 1 + next_u32(&mut state) as usize % 513;
@@ -36,18 +41,21 @@ fn bulk_history_matches_bytewise_reference_across_wraps() {
             model.push(byte);
         }
 
-        let mut output = vec![0_u8; output_len];
+        let mut output = prefix.to_vec();
+        output.resize(prefix.len() + output_len, 0);
         assert_eq!(
-            history.copy_into(distance, count, &mut output),
+            history.copy_at(&mut output, prefix.len(), distance, count),
             Ok(produced),
             "round={round} distance={distance} count={count} output_len={output_len}"
         );
         assert_eq!(
-            &output[..produced],
+            &output[prefix.len()..prefix.len() + produced],
             expected,
             "round={round} distance={distance} count={count} output_len={output_len}"
         );
 
+        assert_eq!(&output[..prefix.len()], prefix);
+        history.commit(&output[..prefix.len() + produced], false);
         let expected_previous = model[model.len() - 1];
         let expected_second_previous = model[model.len() - 2];
         assert_eq!(

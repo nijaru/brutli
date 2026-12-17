@@ -3,6 +3,14 @@ pub(super) enum HistoryError {
     InvalidDistance,
 }
 
+/// Bytes before `start` belong to this call, possibly to earlier metablocks.
+/// Only older bytes live in the retained history.
+pub(super) struct Output<'a> {
+    pub(super) bytes: &'a mut [u8],
+    pub(super) start: usize,
+    pub(super) history: &'a History,
+}
+
 #[derive(Debug)]
 pub(super) struct History {
     buffer: Vec<u8>,
@@ -10,7 +18,6 @@ pub(super) struct History {
     ring_mask: usize,
     window_size: usize,
     write: usize,
-    available: usize,
     previous: u8,
     second_previous: u8,
 }
@@ -25,7 +32,6 @@ impl History {
             ring_mask: ring_size - 1,
             window_size: ring_size - 16,
             write: 0,
-            available: 0,
             previous: 0,
             second_previous: 0,
         }
@@ -36,21 +42,36 @@ impl History {
     }
 
     pub(super) fn max_backward_distance(&self) -> usize {
-        self.available.min(self.window_size)
+        self.distance_limit(0)
     }
 
-    pub(super) fn push(&mut self, byte: u8) {
-        if self.buffer.len() < self.ring_size {
-            self.buffer.push(byte);
-            self.write = self.buffer.len() & self.ring_mask;
-        } else {
-            self.buffer[self.write] = byte;
-            self.write = (self.write + 1) & self.ring_mask;
-        }
+    pub(super) fn distance_limit(&self, written: usize) -> usize {
+        (self.buffer.len() + written).min(self.window_size)
+    }
 
-        self.available = self.available.saturating_add(1).min(self.window_size);
-        self.second_previous = self.previous;
-        self.previous = byte;
+    pub(super) fn context(&self, prefix: &[u8]) -> (u8, u8) {
+        match prefix {
+            [.., second, last] => (*last, *second),
+            [last] => (*last, self.previous),
+            [] => self.previous_bytes(),
+        }
+    }
+
+    #[cfg(test)]
+    fn push(&mut self, byte: u8) {
+        self.push_slice(&[byte]);
+    }
+
+    /// Retain only the suffix addressable by a future call. A completed
+    /// stream needs no backing storage, only its final context.
+    pub(super) fn commit(&mut self, bytes: &[u8], done: bool) {
+        if done {
+            (self.previous, self.second_previous) = self.context(bytes);
+            self.buffer = Vec::new();
+            self.write = 0;
+        } else {
+            self.push_slice(bytes);
+        }
     }
 
     pub(super) fn push_slice(&mut self, bytes: &[u8]) {
@@ -58,11 +79,8 @@ impl History {
             return;
         }
 
-        self.update_previous(bytes);
-        self.available = self
-            .available
-            .saturating_add(bytes.len())
-            .min(self.window_size);
+        let bytes = &bytes[bytes.len().saturating_sub(self.window_size)..];
+        (self.previous, self.second_previous) = self.context(bytes);
 
         let mut remaining = bytes;
         if self.buffer.len() < self.ring_size {
@@ -81,31 +99,49 @@ impl History {
         }
     }
 
+    /// Copy from the logical concatenation of the retained ring and output.
+    /// Once the source reaches this call, expand directly in the destination.
+    #[inline]
+    pub(super) fn copy_at(
+        &self,
+        output: &mut [u8],
+        start: usize,
+        distance: usize,
+        count: usize,
+    ) -> Result<usize, HistoryError> {
+        if distance == 0 || distance > self.distance_limit(start) {
+            return Err(HistoryError::InvalidDistance);
+        }
+        let produced = count.min(output.len() - start);
+        let end = start + produced;
+        let mut pos = start;
+        if distance > start {
+            let older = distance - start;
+            pos += older.min(produced);
+            if pos > start {
+                self.copy_history_prefix(older, &mut output[start..pos]);
+            }
+        }
+        if pos < end {
+            let from = pos - distance;
+            // Keep the source fixed: each iteration doubles the valid pattern.
+            while pos < end {
+                let len = (end - pos).min(pos - from);
+                output.copy_within(from..from + len, pos);
+                pos += len;
+            }
+        }
+        Ok(produced)
+    }
+
+    #[cfg(test)]
     pub(super) fn copy_into(
         &mut self,
         distance: usize,
         count: usize,
         output: &mut [u8],
     ) -> Result<usize, HistoryError> {
-        if distance == 0 || distance > self.max_backward_distance() {
-            return Err(HistoryError::InvalidDistance);
-        }
-
-        let produced = count.min(output.len());
-        if produced == 0 {
-            return Ok(0);
-        }
-
-        let seed_len = produced.min(distance);
-        self.copy_history_prefix(distance, &mut output[..seed_len]);
-
-        let mut filled = seed_len;
-        while filled < produced {
-            let chunk = (produced - filled).min(filled);
-            output.copy_within(..chunk, filled);
-            filled += chunk;
-        }
-
+        let produced = self.copy_at(output, 0, distance, count)?;
         self.push_slice(&output[..produced]);
         Ok(produced)
     }
@@ -127,16 +163,6 @@ impl History {
         output[..first].copy_from_slice(&self.buffer[start..start + first]);
         if first < output_len {
             output[first..].copy_from_slice(&self.buffer[..output_len - first]);
-        }
-    }
-
-    fn update_previous(&mut self, bytes: &[u8]) {
-        if bytes.len() == 1 {
-            self.second_previous = self.previous;
-            self.previous = bytes[0];
-        } else {
-            self.second_previous = bytes[bytes.len() - 2];
-            self.previous = bytes[bytes.len() - 1];
         }
     }
 
@@ -261,7 +287,9 @@ mod tests {
             .map(|index| index.wrapping_mul(53) as u8)
             .collect::<Vec<_>>();
         let mut history = History::new(10);
-        history.push_slice(&bytes);
+        for chunk in bytes.chunks(600) {
+            history.push_slice(chunk);
+        }
         let mut model = bytes;
 
         for distance in [1, 17, 511, 1008] {
@@ -277,7 +305,8 @@ mod tests {
     fn overlapping_copy_reads_seed_across_ring_boundary() {
         let bytes = (0..1100_usize).map(|index| index as u8).collect::<Vec<_>>();
         let mut history = History::new(10);
-        history.push_slice(&bytes);
+        history.push_slice(&bytes[..1000]);
+        history.push_slice(&bytes[1000..]);
         let mut output = [0; 64];
         let distance = 100;
 
@@ -288,6 +317,18 @@ mod tests {
             &output[..],
             &bytes[bytes.len() - distance..bytes.len() - distance + 64]
         );
+    }
+
+    #[test]
+    fn match_crosses_ring_current_output_and_its_own_destination() {
+        let mut history = History::new(10);
+        history.commit(b"abc", false);
+        let mut output = [0; 17];
+        output[..2].copy_from_slice(b"de");
+        assert_eq!(history.copy_at(&mut output, 2, 5, 15), Ok(15));
+        assert_eq!(&output, b"deabcdeabcdeabcde");
+        history.commit(&output, true);
+        assert_eq!(history.buffer.capacity(), 0);
     }
 
     #[test]

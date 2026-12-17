@@ -6,7 +6,7 @@ use super::compressed_trees::CompressedTrees;
 use super::context::LiteralContextMode;
 use super::dictionary::{self, DictionaryError};
 use super::distance::{DistanceDecoder, DistanceError, RecentDistances};
-use super::history::{History, HistoryError};
+use super::history::{HistoryError, Output};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum CompressedStatus {
@@ -99,16 +99,48 @@ impl CompressedBlock {
         }
     }
 
-    pub(super) fn process(
+    #[cfg(test)]
+    fn process(
         &mut self,
         reader: &mut BitReader,
         input: &[u8],
         input_cursor: &mut usize,
         output: &mut [u8],
-        history: &mut History,
+        history: &mut super::history::History,
         recent_distances: &mut RecentDistances,
     ) -> Result<CompressedProgress, CompressedBlockError> {
-        let mut output_cursor = 0;
+        let result = self.run(
+            reader,
+            input,
+            input_cursor,
+            Output {
+                bytes: output,
+                start: 0,
+                history,
+            },
+            recent_distances,
+        )?;
+        history.push_slice(&output[..result.produced]);
+        Ok(result)
+    }
+
+    pub(super) fn run(
+        &mut self,
+        reader: &mut BitReader,
+        input: &[u8],
+        input_cursor: &mut usize,
+        Output {
+            bytes: output,
+            start,
+            history,
+        }: Output<'_>,
+        recent_distances: &mut RecentDistances,
+    ) -> Result<CompressedProgress, CompressedBlockError> {
+        let mut output_cursor = start;
+        let progress = |end, status| CompressedProgress {
+            produced: end - start,
+            status,
+        };
 
         loop {
             match self.phase {
@@ -161,7 +193,11 @@ impl CompressedBlock {
                             continue;
                         }
                         if implicit_distance_zero {
-                            self.begin_copy(copy_length, recent_distances.last(), history)?;
+                            self.begin_copy(
+                                copy_length,
+                                recent_distances.last(),
+                                history.distance_limit(output_cursor),
+                            )?;
                         } else {
                             self.phase = Phase::Distance {
                                 copy_length,
@@ -192,11 +228,11 @@ impl CompressedBlock {
                         LiteralContextMode::from_bits(self.header.literal_context_modes[block]);
                     let trees = &self.trees.literal;
                     let start = output_cursor;
+                    let (mut prev, mut prev2) = history.context(&output[..start]);
                     for byte in &mut output[start..start + count] {
                         let tree = if trees.len() == 1 {
                             &trees[0]
                         } else {
-                            let (prev, prev2) = history.previous_bytes();
                             let context = usize::from(mode.id(prev, prev2));
                             let index = self.header.literal_context_map[block * 64 + context];
                             &trees[usize::from(index)]
@@ -205,7 +241,7 @@ impl CompressedBlock {
                             break;
                         };
                         *byte = literal as u8;
-                        history.push(*byte);
+                        (prev, prev2) = (*byte, prev);
                         output_cursor += 1;
                     }
                     let produced = output_cursor - start;
@@ -259,7 +295,11 @@ impl CompressedBlock {
                         };
                         return Ok(progress(output_cursor, CompressedStatus::NeedInput));
                     };
-                    let is_lz77 = self.begin_copy(copy_length, distance.value, history)?;
+                    let is_lz77 = self.begin_copy(
+                        copy_length,
+                        distance.value,
+                        history.distance_limit(output_cursor),
+                    )?;
                     if distance.should_push && is_lz77 {
                         recent_distances.push(distance.value);
                     }
@@ -272,8 +312,7 @@ impl CompressedBlock {
                         return Ok(progress(output_cursor, CompressedStatus::NeedOutput));
                     }
 
-                    let produced =
-                        history.copy_into(distance, remaining, &mut output[output_cursor..])?;
+                    let produced = history.copy_at(output, output_cursor, distance, remaining)?;
                     output_cursor += produced;
                     self.remaining -= produced;
                     self.phase = if produced == remaining {
@@ -299,7 +338,6 @@ impl CompressedBlock {
                     let end = dictionary.offset + produced;
                     let bytes = &dictionary.bytes[dictionary.offset..end];
                     output[output_cursor..output_cursor + produced].copy_from_slice(bytes);
-                    history.push_slice(bytes);
                     output_cursor += produced;
                     self.remaining -= produced;
 
@@ -324,9 +362,8 @@ impl CompressedBlock {
         &mut self,
         copy_length: usize,
         distance: usize,
-        history: &History,
+        max_backward_distance: usize,
     ) -> Result<bool, CompressedBlockError> {
-        let max_backward_distance = history.max_backward_distance();
         if distance > max_backward_distance {
             let bytes = dictionary::transform(distance, copy_length, max_backward_distance)?;
             if bytes.len() > self.remaining {
@@ -346,10 +383,6 @@ impl CompressedBlock {
         };
         Ok(true)
     }
-}
-
-fn progress(produced: usize, status: CompressedStatus) -> CompressedProgress {
-    CompressedProgress { produced, status }
 }
 
 #[cfg(test)]

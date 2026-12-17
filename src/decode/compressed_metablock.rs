@@ -5,7 +5,7 @@ use super::compressed_block::{
 use super::compressed_header::{CompressedHeader, CompressedHeaderDecoder, CompressedHeaderError};
 use super::compressed_trees::CompressedTreesDecoder;
 use super::distance::RecentDistances;
-use super::history::History;
+use super::history::Output;
 use super::prefix_code_decoder::PrefixCodeDecoderError;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -63,8 +63,7 @@ impl CompressedMetaBlockDecoder {
         reader: &mut BitReader,
         input: &[u8],
         input_cursor: &mut usize,
-        output: &mut [u8],
-        history: &mut History,
+        output: Output<'_>,
         recent_distances: &mut RecentDistances,
     ) -> Result<CompressedProgress, CompressedMetaBlockError> {
         loop {
@@ -108,14 +107,8 @@ impl CompressedMetaBlockDecoder {
                         .block
                         .as_mut()
                         .expect("compressed block is initialized after its trees");
-                    let progress = block.process(
-                        reader,
-                        input,
-                        input_cursor,
-                        output,
-                        history,
-                        recent_distances,
-                    )?;
+                    let progress =
+                        block.run(reader, input, input_cursor, output, recent_distances)?;
                     if progress.status == CompressedStatus::Done {
                         self.state = State::Done;
                     }
