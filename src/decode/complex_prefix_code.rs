@@ -69,12 +69,12 @@ pub(super) struct ComplexPrefixCodeDecoder {
     code_length_space: i16,
     code_length_nonzero: u8,
     code_length_code: CodeLengthTable,
-    lengths: Vec<u8>,
+    // Only present symbols need storage. The cursor also advances over zero runs.
+    symbols: Vec<(u16, u8)>,
     symbol_index: usize,
     previous_nonzero: u8,
     repeat: usize,
     repeat_code_length: u8,
-    nonzero_count: usize,
     space: i32,
 }
 
@@ -99,12 +99,15 @@ impl ComplexPrefixCodeDecoder {
             code_length_space: 32,
             code_length_nonzero: 0,
             code_length_code: CodeLengthTable([0; 32]),
-            lengths: vec![0; usize::from(alphabet_size)],
+            // Start within the byte budget of a dense length array. Many
+            // alphabets, especially commands, use only a small fraction.
+            symbols: Vec::with_capacity(
+                usize::from(alphabet_size).div_ceil(size_of::<(u16, u8)>()),
+            ),
             symbol_index: 0,
             previous_nonzero: INITIAL_REPEATED_CODE_LENGTH,
             repeat: 0,
             repeat_code_length: 0,
-            nonzero_count: 0,
             space: CODE_SPACE,
         }
     }
@@ -179,14 +182,12 @@ impl ComplexPrefixCodeDecoder {
 
     fn push_length(&mut self, length: u8) -> Result<(), ComplexPrefixCodeError> {
         self.repeat = 0;
-        self.lengths[self.symbol_index] = length;
-        self.symbol_index += 1;
-
         if length != 0 {
-            self.previous_nonzero = length;
-            self.nonzero_count += 1;
             self.consume_space(1, length)?;
+            self.previous_nonzero = length;
+            self.symbols.push((self.symbol_index as u16, length));
         }
+        self.symbol_index += 1;
         Ok(())
     }
 
@@ -226,14 +227,13 @@ impl ComplexPrefixCodeDecoder {
             return Err(ComplexPrefixCodeError::RepeatPastAlphabet);
         }
 
-        self.lengths[self.symbol_index..end].fill(code_length);
+        if code_length != 0 {
+            self.consume_space(delta, code_length)?;
+            self.symbols
+                .extend((self.symbol_index..end).map(|i| (i as u16, code_length)));
+        }
         self.symbol_index = end;
         self.repeat = repeat;
-
-        if code_length != 0 {
-            self.nonzero_count += delta;
-            self.consume_space(delta, code_length)?;
-        }
         Ok(())
     }
 
@@ -253,10 +253,10 @@ impl ComplexPrefixCodeDecoder {
     }
 
     fn finish(&mut self) -> Result<PrefixCode, ComplexPrefixCodeError> {
-        if self.nonzero_count < 2 {
+        if self.symbols.len() < 2 {
             return Err(ComplexPrefixCodeError::TooFewSymbols);
         }
-        let code = PrefixCode::from_code_lengths(&self.lengths)?;
+        let code = PrefixCode::from_symbols(&self.symbols)?;
         self.state = State::Done;
         Ok(code)
     }

@@ -51,20 +51,32 @@ impl PrefixCode {
         Self::Single(symbol)
     }
 
+    #[cfg(test)]
     pub(super) fn from_code_lengths(lengths: &[u8]) -> Result<Self, PrefixCodeError> {
+        let symbols: Vec<_> = lengths
+            .iter()
+            .enumerate()
+            .filter(|&(_, &n)| n != 0)
+            .map(|(i, &n)| (i as u16, n))
+            .collect();
+        Self::from_symbols(&symbols)
+    }
+
+    /// Present (symbol, bit length) pairs in ascending symbol order. This
+    /// order breaks ties between canonical codes of the same length.
+    pub(super) fn from_symbols(symbols: &[(u16, u8)]) -> Result<Self, PrefixCodeError> {
         let mut counts = [0_usize; MAX_CODE_BITS + 1];
-        for &length in lengths {
+        for &(_, length) in symbols {
             *counts
                 .get_mut(usize::from(length))
                 .ok_or(PrefixCodeError::InvalidCodeLength)? += 1;
         }
-        match lengths.len() - counts[0] {
-            0 => return Err(PrefixCodeError::Empty),
-            1 => {
-                return Ok(Self::Single(
-                    lengths.iter().position(|&n| n != 0).unwrap() as u16
-                ));
-            }
+        if counts[0] != 0 {
+            return Err(PrefixCodeError::InvalidCodeLength);
+        }
+        match symbols {
+            [] => return Err(PrefixCodeError::Empty),
+            &[(symbol, _)] => return Ok(Self::Single(symbol)),
             _ => {}
         }
 
@@ -102,10 +114,7 @@ impl PrefixCode {
         }
         let mut entries = vec![Entry::default(); size];
         let mut offset = root_size;
-        for (symbol, &bits) in lengths.iter().enumerate() {
-            if bits == 0 {
-                continue;
-            }
+        for &(symbol, bits) in symbols {
             let next = &mut first[usize::from(bits)];
             let key = next.reverse_bits() >> (usize::BITS - u32::from(bits));
             *next += 1;
@@ -133,7 +142,7 @@ impl PrefixCode {
             };
             for index in (start..table.len()).step_by(stride) {
                 table[index] = Entry {
-                    value: symbol as u16,
+                    value: symbol,
                     bits,
                     mask: 0,
                 };
@@ -341,6 +350,20 @@ mod tests {
         assert_eq!(
             PrefixCode::from_code_lengths(&[1, 1, 1]).unwrap_err(),
             PrefixCodeError::Oversubscribed
+        );
+    }
+
+    #[test]
+    fn sparse_codes_preserve_symbol_numbers_in_secondary_tables() {
+        let mut symbols: Vec<_> = (0..9).map(|i| (i * 70, i as u8 + 1)).collect();
+        symbols.push((703, 9));
+        let code = PrefixCode::from_symbols(&symbols).unwrap();
+        for (i, &(symbol, bits)) in symbols.iter().enumerate() {
+            assert_eq!(code.lookup((1 << i) - 1), (symbol, bits));
+        }
+        assert_eq!(
+            PrefixCode::from_symbols(&[(0, 0)]).unwrap_err(),
+            PrefixCodeError::InvalidCodeLength
         );
     }
 

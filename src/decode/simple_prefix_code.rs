@@ -108,11 +108,9 @@ impl SimplePrefixCodeDecoder {
                 (4, true) => [1, 2, 3, 3],
                 _ => unreachable!(),
             };
-            let mut lengths = vec![0_u8; usize::from(self.alphabet_size)];
-            for index in 0..count {
-                lengths[usize::from(self.symbols[index])] = code_lengths[index];
-            }
-            PrefixCode::from_code_lengths(&lengths)?
+            let mut symbols: [_; 4] = std::array::from_fn(|i| (self.symbols[i], code_lengths[i]));
+            symbols[..count].sort_unstable_by_key(|&(symbol, _)| symbol);
+            PrefixCode::from_symbols(&symbols[..count])?
         };
 
         self.state = State::SymbolCount;
