@@ -20,6 +20,10 @@ pub(super) enum PrefixCode {
 
 /// Leaves store the symbol and total bit count. Branches store the offset
 /// and mask of a secondary table, with bits == 0.
+///
+/// Other architectures benefit from one packed 32-bit lookup word; x86-64
+/// gets better scheduling from directly loadable fields.
+#[cfg(target_arch = "x86_64")]
 #[derive(Debug, Clone, Copy, Default)]
 pub(super) struct Entry {
     value: u16,
@@ -27,21 +31,105 @@ pub(super) struct Entry {
     mask: u8,
 }
 
+#[cfg(target_arch = "x86_64")]
+impl Entry {
+    #[inline(always)]
+    const fn leaf(symbol: u16, bits: u8) -> Self {
+        Self {
+            value: symbol,
+            bits,
+            mask: 0,
+        }
+    }
+
+    #[inline(always)]
+    const fn branch(offset: u16, mask: u8) -> Self {
+        Self {
+            value: offset,
+            bits: 0,
+            mask,
+        }
+    }
+
+    #[inline(always)]
+    const fn value(self) -> u16 {
+        self.value
+    }
+
+    #[inline(always)]
+    const fn bits(self) -> u8 {
+        self.bits
+    }
+
+    #[inline(always)]
+    const fn mask(self) -> u8 {
+        self.mask
+    }
+
+    #[inline(always)]
+    fn tag_leaf(&mut self, mode: super::context::LiteralContextMode) {
+        if self.bits != 0 {
+            let byte = self.value as u8;
+            self.value = u16::from_le_bytes([byte, mode.previous_bits(byte)]);
+        }
+    }
+}
+
+/// Low 16 bits hold the symbol or secondary offset, then the bit count and
+/// secondary mask. Branches have bits == 0.
+#[cfg(not(target_arch = "x86_64"))]
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct Entry(u32);
+
+#[cfg(not(target_arch = "x86_64"))]
+impl Entry {
+    #[inline(always)]
+    const fn leaf(symbol: u16, bits: u8) -> Self {
+        Self(symbol as u32 | (bits as u32) << 16)
+    }
+
+    #[inline(always)]
+    const fn branch(offset: u16, mask: u8) -> Self {
+        Self(offset as u32 | (mask as u32) << 24)
+    }
+
+    #[inline(always)]
+    const fn value(self) -> u16 {
+        self.0 as u16
+    }
+
+    #[inline(always)]
+    const fn bits(self) -> u8 {
+        (self.0 >> 16) as u8
+    }
+
+    #[inline(always)]
+    const fn mask(self) -> u8 {
+        (self.0 >> 24) as u8
+    }
+
+    #[inline(always)]
+    fn tag_leaf(&mut self, mode: super::context::LiteralContextMode) {
+        if self.bits() != 0 {
+            let byte = self.value() as u8;
+            self.0 =
+                (self.0 & !0xffff) | u32::from(byte) | u32::from(mode.previous_bits(byte)) << 8;
+        }
+    }
+}
+
 impl PrefixCode {
     /// Literal leaves need only eight symbol bits. Cache their contribution
     /// to the next context in the high byte, leaving branch offsets intact.
     pub(super) fn tag_literals(&mut self, mode: super::context::LiteralContextMode) {
-        let tag = |value: &mut u16| {
-            let byte = *value as u8;
-            *value = u16::from_le_bytes([byte, mode.previous_bits(byte)]);
-        };
         match self {
-            Self::Single(v) => tag(v),
+            Self::Single(symbol) => {
+                let byte = *symbol as u8;
+                *symbol = u16::from_le_bytes([byte, mode.previous_bits(byte)]);
+            }
             Self::Table { entries, .. } => {
                 for entry in entries {
-                    if entry.bits != 0 {
-                        tag(&mut entry.value);
-                    }
+                    entry.tag_leaf(mode);
                 }
             }
         }
@@ -125,18 +213,14 @@ impl PrefixCode {
             } else {
                 let width = widths[root];
                 let len = 1 << width;
-                if entries[root].value == 0 {
+                if entries[root].value() == 0 {
                     // At most 512 roots, each with a secondary table of at
                     // most 2^(15 - ROOT_BITS) entries. Offsets fit in u16.
                     debug_assert!(offset + len <= usize::from(u16::MAX));
-                    entries[root] = Entry {
-                        value: offset as u16,
-                        bits: 0,
-                        mask: (len - 1) as u8,
-                    };
+                    entries[root] = Entry::branch(offset as u16, (len - 1) as u8);
                     offset += len;
                 }
-                let base = usize::from(entries[root].value);
+                let base = usize::from(entries[root].value());
                 (
                     &mut entries[base..base + len],
                     key >> ROOT_BITS,
@@ -144,11 +228,7 @@ impl PrefixCode {
                 )
             };
             for index in (start..table.len()).step_by(stride) {
-                table[index] = Entry {
-                    value: symbol,
-                    bits,
-                    mask: 0,
-                };
+                table[index] = Entry::leaf(symbol, bits);
             }
         }
         debug_assert_eq!(offset, size);
@@ -164,11 +244,11 @@ impl PrefixCode {
             Self::Single(symbol) => (*symbol, 0),
             Self::Table { mask, entries } => {
                 let mut entry = entries[key & mask];
-                if entry.bits == 0 {
-                    entry = entries
-                        [usize::from(entry.value) + ((key >> ROOT_BITS) & usize::from(entry.mask))];
+                if entry.bits() == 0 {
+                    entry = entries[usize::from(entry.value())
+                        + ((key >> ROOT_BITS) & usize::from(entry.mask()))];
                 }
-                (entry.value, entry.bits)
+                (entry.value(), entry.bits())
             }
         }
     }
