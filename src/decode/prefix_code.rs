@@ -12,6 +12,25 @@ pub(super) enum PrefixCodeError {
 
 const ROOT_BITS: usize = 9;
 
+#[cfg(target_arch = "x86_64")]
+const REVERSE8: [u8; 256] = {
+    let mut table = [0_u8; 256];
+    let mut i = 0;
+    while i < 256 {
+        table[i] = (i as u8).reverse_bits();
+        i += 1;
+    }
+    table
+};
+
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn reverse_low_bits(value: u16, bits: u32) -> usize {
+    let reversed = u16::from(REVERSE8[usize::from(value as u8)]) << 8
+        | u16::from(REVERSE8[usize::from((value >> 8) as u8)]);
+    usize::from(reversed >> (16 - bits))
+}
+
 #[derive(Debug, Clone)]
 pub(super) enum PrefixCode {
     Single(u16),
@@ -24,6 +43,7 @@ pub(super) enum PrefixCode {
 /// Other architectures benefit from one packed 32-bit lookup word; x86-64
 /// gets better scheduling from directly loadable fields.
 #[cfg(target_arch = "x86_64")]
+#[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
 pub(super) struct Entry {
     value: u16,
@@ -58,7 +78,12 @@ impl Entry {
 
     #[inline(always)]
     const fn bits(self) -> u8 {
-        self.bits
+        self.bits & 0x0f
+    }
+
+    #[inline(always)]
+    const fn second_bits(self) -> u8 {
+        self.bits >> 4
     }
 
     #[inline(always)]
@@ -67,10 +92,17 @@ impl Entry {
     }
 
     #[inline(always)]
+    const fn raw(self) -> u32 {
+        self.value as u32 | (self.bits as u32) << 16 | (self.mask as u32) << 24
+    }
+
+    #[inline(always)]
     fn tag_leaf(&mut self, mode: super::context::LiteralContextMode) {
-        if self.bits != 0 {
+        let length = self.bits;
+        if length & 0x0f != 0 {
             let byte = self.value as u8;
             self.value = u16::from_le_bytes([byte, mode.previous_bits(byte)]);
+            self.bits = (length & 0x0f) | (mode.second_bits(byte) << 4);
         }
     }
 }
@@ -100,7 +132,12 @@ impl Entry {
 
     #[inline(always)]
     const fn bits(self) -> u8 {
-        (self.0 >> 16) as u8
+        ((self.0 >> 16) as u8) & 0x0f
+    }
+
+    #[inline(always)]
+    const fn second_bits(self) -> u8 {
+        ((self.0 >> 20) as u8) & 0x0f
     }
 
     #[inline(always)]
@@ -109,16 +146,120 @@ impl Entry {
     }
 
     #[inline(always)]
+    const fn raw(self) -> u32 {
+        self.0
+    }
+
+    #[inline(always)]
     fn tag_leaf(&mut self, mode: super::context::LiteralContextMode) {
-        if self.bits() != 0 {
+        let length = self.bits();
+        if length != 0 {
             let byte = self.value() as u8;
-            self.0 =
-                (self.0 & !0xffff) | u32::from(byte) | u32::from(mode.previous_bits(byte)) << 8;
+            self.0 = (self.0 & 0xff00_0000)
+                | u32::from(byte)
+                | u32::from(mode.previous_bits(byte)) << 8
+                | u32::from(length | (mode.second_bits(byte) << 4)) << 16;
         }
     }
 }
 
+const _: () = assert!(size_of::<Entry>() == 4);
+
+#[inline(always)]
+fn fill_entries(table: &mut [Entry], start: usize, stride: usize, raw: u32) {
+    let len = table.len();
+    let mut index = start;
+    while index < len {
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: x86 Entry is repr(C) and exactly one u32. Vec entries may
+        // only be 2-byte aligned, so the store is unaligned.
+        unsafe {
+            table
+                .as_mut_ptr()
+                .add(index)
+                .cast::<u32>()
+                .write_unaligned(raw);
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            table[index] = Entry(raw);
+        }
+        index += stride;
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct TableRef<'a> {
+    mask: usize,
+    entries: &'a [Entry],
+}
+
+impl<'a> TableRef<'a> {
+    #[inline(always)]
+    pub(super) fn empty() -> Self {
+        Self {
+            mask: 0,
+            entries: &[],
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn lookup_tagged(self, key: usize) -> (u16, u8, u8) {
+        let root = key & self.mask;
+        debug_assert!(root < self.entries.len());
+        // Tables are complete prefix codes: every bit pattern selects an
+        // entry written by `from_symbols`.
+        let mut entry = unsafe { *self.entries.get_unchecked(root) };
+        if entry.bits() == 0 {
+            let index =
+                usize::from(entry.value()) + ((key >> ROOT_BITS) & usize::from(entry.mask()));
+            debug_assert!(index < self.entries.len());
+            entry = unsafe { *self.entries.get_unchecked(index) };
+        }
+        (entry.value(), entry.bits(), entry.second_bits())
+    }
+}
+
+#[inline(always)]
+pub(super) fn lookup_full(entries: &[Entry], key: usize) -> (u16, u8, u8) {
+    let root = key & FULL_ROOT_MASK;
+    debug_assert!(root < entries.len());
+    let ptr = entries.as_ptr();
+    // Entry is four bytes on every target: symbol/offset, bit count and
+    // context tag in the high nibble, then the secondary mask.
+    let mut raw = unsafe { ptr.add(root).cast::<u32>().read_unaligned() };
+    let mut bits = (raw >> 16) as u8;
+    if bits & 0x0f == 0 {
+        let index = (raw & 0xffff) as usize + ((key >> ROOT_BITS) & ((raw >> 24) as usize));
+        debug_assert!(index < entries.len());
+        raw = unsafe { ptr.add(index).cast::<u32>().read_unaligned() };
+        bits = (raw >> 16) as u8;
+    }
+    ((raw & 0xffff) as u16, bits & 0x0f, bits >> 4)
+}
+
+pub(super) const FULL_ROOT_MASK: usize = (1 << ROOT_BITS) - 1;
+
 impl PrefixCode {
+    #[inline(always)]
+    pub(super) fn full_table(&self) -> Option<&[Entry]> {
+        match self {
+            Self::Table { mask, entries } if *mask == FULL_ROOT_MASK => Some(entries),
+            _ => None,
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn table_ref(&self) -> Option<TableRef<'_>> {
+        match self {
+            Self::Single(_) => None,
+            Self::Table { mask, entries } => Some(TableRef {
+                mask: *mask,
+                entries,
+            }),
+        }
+    }
+
     /// Literal leaves need only eight symbol bits. Cache their contribution
     /// to the next context in the high byte, leaving branch offsets intact.
     pub(super) fn tag_literals(&mut self, mode: super::context::LiteralContextMode) {
@@ -191,8 +332,14 @@ impl PrefixCode {
         for bits in ROOT_BITS + 1..=max {
             for code in first[bits]..first[bits] + counts[bits] {
                 let prefix = code >> (bits - ROOT_BITS);
-                widths[prefix.reverse_bits() >> (usize::BITS - ROOT_BITS as u32)] =
-                    (bits - ROOT_BITS) as u8;
+                #[cfg(target_arch = "x86_64")]
+                let reversed = {
+                    let prefix = prefix as u16;
+                    usize::from(REVERSE8[usize::from(prefix as u8)]) << 1 | usize::from(prefix >> 8)
+                };
+                #[cfg(not(target_arch = "x86_64"))]
+                let reversed = prefix.reverse_bits() >> (usize::BITS - ROOT_BITS as u32);
+                widths[reversed] = (bits - ROOT_BITS) as u8;
             }
         }
         let mut size = root_size;
@@ -205,6 +352,9 @@ impl PrefixCode {
         let mut offset = root_size;
         for &(symbol, bits) in symbols {
             let next = &mut first[usize::from(bits)];
+            #[cfg(target_arch = "x86_64")]
+            let key = reverse_low_bits(*next as u16, u32::from(bits));
+            #[cfg(not(target_arch = "x86_64"))]
             let key = next.reverse_bits() >> (usize::BITS - u32::from(bits));
             *next += 1;
             let root = key & mask;
@@ -227,9 +377,7 @@ impl PrefixCode {
                     1 << (usize::from(bits) - ROOT_BITS),
                 )
             };
-            for index in (start..table.len()).step_by(stride) {
-                table[index] = Entry::leaf(symbol, bits);
-            }
+            fill_entries(table, start, stride, Entry::leaf(symbol, bits).raw());
         }
         debug_assert_eq!(offset, size);
         Ok(Self::Table {
@@ -243,10 +391,17 @@ impl PrefixCode {
         match self {
             Self::Single(symbol) => (*symbol, 0),
             Self::Table { mask, entries } => {
-                let mut entry = entries[key & mask];
+                let entries: &[Entry] = entries;
+                let root = key & mask;
+                debug_assert!(root < entries.len());
+                // Tables are complete prefix codes: every bit pattern selects
+                // an entry written by `from_symbols`.
+                let mut entry = unsafe { *entries.get_unchecked(root) };
                 if entry.bits() == 0 {
-                    entry = entries[usize::from(entry.value())
-                        + ((key >> ROOT_BITS) & usize::from(entry.mask()))];
+                    let index = usize::from(entry.value())
+                        + ((key >> ROOT_BITS) & usize::from(entry.mask()));
+                    debug_assert!(index < entries.len());
+                    entry = unsafe { *entries.get_unchecked(index) };
                 }
                 (entry.value(), entry.bits())
             }
