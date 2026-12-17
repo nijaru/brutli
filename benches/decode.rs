@@ -4,6 +4,9 @@ use std::sync::LazyLock;
 use brutli::DecodeStatus;
 use divan::counter::BytesCount;
 
+#[cfg(feature = "current-google-reference")]
+mod google;
+
 struct Case {
     source: Vec<u8>,
     compressed: Vec<u8>,
@@ -19,6 +22,10 @@ impl Case {
         let mut compressed = Vec::new();
         encoder.read_to_end(&mut compressed).unwrap();
 
+        Self::validated(source, compressed)
+    }
+
+    fn validated(source: Vec<u8>, compressed: Vec<u8>) -> Self {
         let decoded = brutli::decompress(&compressed, source.len()).unwrap();
         assert_eq!(
             decoded, source,
@@ -359,13 +366,22 @@ mod corpus {
         ($name:ident, $file:literal, $quality:literal) => {
             mod $name {
                 use super::*;
-                static CASE: LazyLock<Case> = LazyLock::new(|| {
-                    let mut source =
+                fn source() -> Vec<u8> {
+                    let mut bytes =
                         std::fs::read(concat!("google-brotli/tests/testdata/", $file)).unwrap();
-                    source.truncate(512 * 1024);
-                    Case::with_quality(source, $quality)
+                    bytes.truncate(512 * 1024);
+                    bytes
+                }
+
+                static RUST: LazyLock<Case> =
+                    LazyLock::new(|| Case::with_quality(source(), $quality));
+                static GOOGLE: LazyLock<Case> = LazyLock::new(|| {
+                    let bytes = source();
+                    let compressed = google::compress(&bytes, $quality);
+                    Case::validated(bytes, compressed)
                 });
-                decode_benches!(decode, CASE);
+                decode_benches!(from_rust, RUST);
+                decode_benches!(from_google, GOOGLE);
             }
         };
     }

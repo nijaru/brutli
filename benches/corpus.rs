@@ -59,7 +59,7 @@ fn print_ratio(name: &str, case: &Case) {
         );
         #[cfg(feature = "current-google-reference")]
         {
-            let google = google_brotli_compress(source, quality);
+            let google = google::compress(source, quality.into());
             validate(source, &google, "Google Brotli");
             print!(" google={}", google.len());
         }
@@ -68,45 +68,7 @@ fn print_ratio(name: &str, case: &Case) {
 }
 
 #[cfg(feature = "current-google-reference")]
-fn google_brotli_compress(source: &[u8], quality: u8) -> Vec<u8> {
-    let capacity = unsafe {
-        // SAFETY: The function only computes an upper bound from the supplied size.
-        BrotliEncoderMaxCompressedSize(source.len())
-    };
-    let mut compressed = vec![0_u8; capacity];
-    let mut compressed_size = capacity;
-    let result = unsafe {
-        // SAFETY: The input pointer is valid for `source.len()` bytes. The output
-        // pointer is valid for `capacity` bytes and `compressed_size` supplies
-        // that capacity to the encoder.
-        BrotliEncoderCompress(
-            quality.into(),
-            22,
-            0,
-            source.len(),
-            source.as_ptr(),
-            &mut compressed_size,
-            compressed.as_mut_ptr(),
-        )
-    };
-    assert_ne!(result, 0, "linked Google Brotli encoder failed");
-    compressed.truncate(compressed_size);
-    compressed
-}
-
-#[cfg(feature = "current-google-reference")]
-unsafe extern "C" {
-    fn BrotliEncoderMaxCompressedSize(input_size: usize) -> usize;
-    fn BrotliEncoderCompress(
-        quality: i32,
-        lgwin: i32,
-        mode: i32,
-        input_size: usize,
-        input_buffer: *const u8,
-        encoded_size: *mut usize,
-        encoded_buffer: *mut u8,
-    ) -> i32;
-}
+mod google;
 
 macro_rules! corpus_benches {
     ($name:ident, $case:ident) => {
@@ -127,7 +89,7 @@ macro_rules! corpus_benches {
                 let source = $case.source.as_slice();
                 bencher
                     .counter(BytesCount::new(source.len()))
-                    .bench(|| google_brotli_compress(divan::black_box(source), quality));
+                    .bench(|| google::compress(divan::black_box(source), quality.into()));
             }
         }
     };

@@ -130,8 +130,10 @@ C libraries with `current-google-reference`.
 
 The `corpus` benchmark and the real-file cases in `decode` need a Google
 Brotli checkout at `google-brotli/`. The latter also require
-`current-google-reference` and use identical **rust-brotli** streams at
-qualities 5 and 11 for every decoder.
+`current-google-reference` and compare every decoder on the same streams from
+rust-brotli (`from_rust`) and Google Brotli (`from_google`) at qualities 5
+and 11 with `WBITS=22`. Fixture compression and validation run outside the
+timed loop.
 
 On Linux, `bash scripts/profile-decode.sh` uses `perf` and `jq`. Set
 `GOOGLE_BROTLI_BUILD` to the directory containing the static Google libraries
