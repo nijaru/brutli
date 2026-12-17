@@ -1,6 +1,8 @@
 # brutli
 
-A from-scratch Brotli implementation in Rust, targeting RFC 7932.
+Brutli is a native Rust implementation of RFC 7932 with no runtime dependencies.
+The [design goal](DESIGN.md) is to compete with the fastest Brotli decoders
+and compress to fewer bytes at comparable speeds.
 
 **Status:** the decoder is functional and the encoder supports qualities
 `0..=11` with compressed and stored streams. The encoder is still under
@@ -81,9 +83,11 @@ let compressed = compress_with_options(
 )?;
 ```
 
-For streaming, `Encoder` provides `process` and `finish` with the same
-bounded-output model as `Decoder`. `EncoderOptions` validates quality and
-window bits (`10..=24`).
+For streaming, `Encoder::process` consumes the full input slice and buffers
+encoded bytes that don't fit in the output slice. Use small input chunks and
+drain pending output with empty input on `NeedOutput` to limit buffering.
+Call `finish` until it returns `Done`. `EncoderOptions` validates quality
+and window bits (`10..=24`).
 
 Quality levels `10` and `11` do not yet use Zopfli-style optimal parsing.
 `EncoderMode::Font` selects Brotli's font distance parameters; other modes
@@ -110,9 +114,11 @@ cargo bench --bench decode
 cargo bench --bench encode
 ```
 
-Enable `current-google-reference` to add the pinned Google Brotli C
-implementation. That feature requires linking a local Google Brotli build; the
-benchmark workflow builds the pinned commit automatically. On Linux,
+The encode benchmark reports compressed sizes and throughput at qualities 1
+and 5. The optional `corpus` benchmark uses files from a Google Brotli checkout
+at `google-brotli/`. The [benchmark workflow](.github/workflows/benchmark.yml)
+shows how to build and link the pinned C reference for
+`current-google-reference`. On Linux,
 `scripts/profile-decode.sh` profiles the decoder, with an optional Google
 comparator via `GOOGLE_BROTLI_BUILD`.
 

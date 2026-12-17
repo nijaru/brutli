@@ -1,8 +1,7 @@
-//! Brutli is an idiomatic Brotli implementation in Rust.
+//! RFC 7932 Brotli compression and decompression in Rust.
 //!
-//! The RFC 7932 decoder provides incremental buffer-to-buffer decoding. The
-//! encoder provides a one-shot standards-compliant baseline with compressed
-//! and stored meta-blocks.
+//! Use [`compress`] and [`decompress`] for whole buffers, [`Encoder`] and
+//! [`Decoder`] for incremental processing, or [`DecoderReader`] for buffered I/O.
 
 #![deny(unsafe_op_in_unsafe_fn)]
 #![warn(missing_docs)]
