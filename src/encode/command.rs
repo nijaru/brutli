@@ -16,7 +16,7 @@ const COPY_EXTRA_BITS: [u8; 24] = [
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct LengthCode {
-    code: usize,
+    code: u8,
     extra: u32,
     extra_bits: u8,
 }
@@ -24,15 +24,19 @@ struct LengthCode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct InsertCommand {
     pub(super) symbol: u16,
-    insert: LengthCode,
-    copy: LengthCode,
+    insert_extra: u32,
+    copy_extra: u32,
+    insert_bits: u8,
+    copy_bits: u8,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct ExplicitCommand {
     pub(super) symbol: u16,
-    insert: LengthCode,
-    copy: LengthCode,
+    insert_extra: u32,
+    copy_extra: u32,
+    insert_bits: u8,
+    copy_bits: u8,
 }
 
 impl InsertCommand {
@@ -42,18 +46,20 @@ impl InsertCommand {
         let symbol = combine_length_codes(insert.code, copy.code, false);
         Self {
             symbol,
-            insert,
-            copy,
+            insert_extra: insert.extra,
+            copy_extra: copy.extra,
+            insert_bits: insert.extra_bits,
+            copy_bits: copy.extra_bits,
         }
     }
 
     pub(super) const fn extra_bit_count(self) -> u8 {
-        self.insert.extra_bits + self.copy.extra_bits
+        self.insert_bits + self.copy_bits
     }
 
     pub(super) fn write_extra(self, writer: &mut BitWriter) {
-        write_length_extra(writer, self.insert);
-        write_length_extra(writer, self.copy);
+        write_length_extra(writer, self.insert_extra, self.insert_bits);
+        write_length_extra(writer, self.copy_extra, self.copy_bits);
     }
 }
 
@@ -72,8 +78,10 @@ impl ExplicitCommand {
         let symbol = combine_length_codes(insert.code, copy.code, use_last_distance);
         Self {
             symbol,
-            insert,
-            copy,
+            insert_extra: insert.extra,
+            copy_extra: copy.extra,
+            insert_bits: insert.extra_bits,
+            copy_bits: copy.extra_bits,
         }
     }
 
@@ -82,12 +90,12 @@ impl ExplicitCommand {
     }
 
     pub(super) const fn extra_bit_count(self) -> u8 {
-        self.insert.extra_bits + self.copy.extra_bits
+        self.insert_bits + self.copy_bits
     }
 
     pub(super) fn write_extra(self, writer: &mut BitWriter) {
-        write_length_extra(writer, self.insert);
-        write_length_extra(writer, self.copy);
+        write_length_extra(writer, self.insert_extra, self.insert_bits);
+        write_length_extra(writer, self.copy_extra, self.copy_bits);
     }
 }
 
@@ -130,15 +138,15 @@ impl LengthAlphabet {
             self.bases.partition_point(|&base| base <= length) - 1
         };
         LengthCode {
-            code,
+            code: code as u8,
             extra: (length - self.bases[code]) as u32,
             extra_bits: self.extra_bits[code],
         }
     }
 }
 
-fn combine_length_codes(insert_code: usize, copy_code: usize, use_last_distance: bool) -> u16 {
-    let low_bits = (copy_code & 7) | ((insert_code & 7) << 3);
+fn combine_length_codes(insert_code: u8, copy_code: u8, use_last_distance: bool) -> u16 {
+    let low_bits = usize::from((copy_code & 7) | ((insert_code & 7) << 3));
     if use_last_distance && insert_code < 8 && copy_code < 16 {
         return (if copy_code < 8 {
             low_bits
@@ -147,13 +155,13 @@ fn combine_length_codes(insert_code: usize, copy_code: usize, use_last_distance:
         }) as u16;
     }
 
-    let mut offset = 2 * ((copy_code >> 3) + 3 * (insert_code >> 3));
+    let mut offset = 2 * (usize::from(copy_code >> 3) + 3 * usize::from(insert_code >> 3));
     offset = (offset << 5) + 0x40 + ((0x520d40_usize >> offset) & 0xc0);
     (offset | low_bits) as u16
 }
 
-fn write_length_extra(writer: &mut BitWriter, code: LengthCode) {
-    writer.write_bits(u64::from(code.extra), code.extra_bits);
+fn write_length_extra(writer: &mut BitWriter, extra: u32, extra_bits: u8) {
+    writer.write_bits(u64::from(extra), extra_bits);
 }
 
 #[cfg(test)]
@@ -169,7 +177,7 @@ mod tests {
                 for length in [base, last.min(1 << 24), 255, 256] {
                     if (base..=last).contains(&length) {
                         let encoded = alphabet.encode(length);
-                        assert_eq!(encoded.code, index);
+                        assert_eq!(usize::from(encoded.code), index);
                         assert_eq!(encoded.extra as usize, length - base);
                     }
                 }

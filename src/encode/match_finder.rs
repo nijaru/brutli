@@ -24,12 +24,12 @@ const NO_POSITION: u32 = u32::MAX;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct MatchCommand {
-    pub(super) insert_start: usize,
-    pub(super) insert_length: usize,
-    pub(super) copy_length: usize,
-    pub(super) copy_length_code: usize,
-    pub(super) distance: usize,
-    pub(super) distance_code: usize,
+    pub(super) insert_start: u32,
+    pub(super) insert_length: u32,
+    pub(super) copy_length: u32,
+    pub(super) copy_length_code: u32,
+    pub(super) distance: u32,
+    pub(super) distance_code: u32,
 }
 
 #[derive(Debug, Default)]
@@ -171,12 +171,12 @@ impl MatchFinder {
                 }
 
                 commands.push(MatchCommand {
-                    insert_start,
-                    insert_length,
-                    copy_length: result.length,
-                    copy_length_code: result.length_code,
-                    distance: result.distance,
-                    distance_code,
+                    insert_start: insert_start as u32,
+                    insert_length: insert_length as u32,
+                    copy_length: result.length as u32,
+                    copy_length_code: result.length_code as u32,
+                    distance: result.distance as u32,
+                    distance_code: distance_code as u32,
                 });
 
                 let mut range_start = position + 2;

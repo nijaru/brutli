@@ -39,7 +39,8 @@ const COMPLEX_UTF8_CONTEXT_MAP: [u8; 64] = [
 
 #[derive(Debug, Clone, Copy)]
 struct EncodedMatch {
-    parsed: MatchCommand,
+    insert_start: u32,
+    insert_length: u32,
     command: ExplicitCommand,
     distance: Option<DistanceCode>,
 }
@@ -98,7 +99,7 @@ fn build_bundle(
     let tail_length = chunk_end - tail_start;
     let literal_count = commands
         .iter()
-        .map(|command| command.insert_length)
+        .map(|command| command.insert_length as usize)
         .sum::<usize>()
         + tail_length;
     let command_count = commands.len() + usize::from(tail_length != 0);
@@ -106,8 +107,8 @@ fn build_bundle(
         .iter()
         .filter(|parsed| {
             ExplicitCommand::for_insert_and_copy_code(
-                parsed.insert_length,
-                parsed.copy_length_code,
+                parsed.insert_length as usize,
+                parsed.copy_length_code as usize,
                 parsed.distance_code == 0,
             )
             .requires_distance()
@@ -130,13 +131,13 @@ fn build_bundle(
 
     for parsed in commands {
         let command = ExplicitCommand::for_insert_and_copy_code(
-            parsed.insert_length,
-            parsed.copy_length_code,
+            parsed.insert_length as usize,
+            parsed.copy_length_code as usize,
             parsed.distance_code == 0,
         );
         let distance = command.requires_distance().then(|| {
             DistanceCode::for_code(
-                parsed.distance_code,
+                parsed.distance_code as usize,
                 direct_distance_codes,
                 distance_postfix_bits,
             )
@@ -149,14 +150,15 @@ fn build_bundle(
         }
         collect_literals(
             input,
-            parsed.insert_start,
-            parsed.insert_start + parsed.insert_length,
+            parsed.insert_start as usize,
+            (parsed.insert_start + parsed.insert_length) as usize,
             &literal_context,
             &mut literal_frequencies,
             &mut literal_splitter,
         );
         encoded.push(EncodedMatch {
-            parsed: *parsed,
+            insert_start: parsed.insert_start,
+            insert_length: parsed.insert_length,
             command,
             distance,
         });
@@ -259,11 +261,11 @@ impl EncodingBundle {
             self.command_code
                 .write_symbol(writer, encoded.command.symbol);
             encoded.command.write_extra(writer);
+            let start = encoded.insert_start as usize;
             write_literal_slice(
                 writer,
                 &self.literal_code,
-                &input[encoded.parsed.insert_start
-                    ..encoded.parsed.insert_start + encoded.parsed.insert_length],
+                &input[start..start + encoded.insert_length as usize],
             );
             if let Some(distance) = encoded.distance {
                 self.distance_code.write_symbol(writer, distance.symbol);
@@ -340,8 +342,8 @@ impl EncodingBundle {
                 &mut literal_cursor,
                 &literal_codes,
                 input,
-                encoded.parsed.insert_start,
-                encoded.parsed.insert_start + encoded.parsed.insert_length,
+                encoded.insert_start as usize,
+                (encoded.insert_start + encoded.insert_length) as usize,
                 &self.literal_map,
             );
             if let Some(distance) = encoded.distance {
@@ -422,6 +424,7 @@ impl EncodingBundle {
             else {
                 break;
             };
+            drop(parse);
             let mut candidate_bits = size(&candidate);
             let regional = candidate.regional_literals(input);
             let choose = |candidate: &mut Self, current: usize, (map, split)| {
@@ -497,6 +500,7 @@ pub(super) fn try_compress(input: &[u8], config: EncoderConfig) -> Option<Vec<u8
     }
 
     let bundle = build_bundle(input, 0, config, &parse.commands, parse.tail_start)?;
+    drop(parse);
     let (bundle, _) = bundle.refine(
         input,
         0,
@@ -547,15 +551,19 @@ pub(super) fn emit_chunk(
     let parse = finder.parse_chunk(&window[..chunk_end], chunk_start);
 
     let length = chunk_end - chunk_start;
-    if !parse.commands.is_empty()
-        && let Some(bundle) = build_bundle(
+    let bundle = if parse.commands.is_empty() {
+        None
+    } else {
+        build_bundle(
             &window[..chunk_end],
             chunk_start,
             config,
             &parse.commands,
             parse.tail_start,
         )
-    {
+    };
+    drop(parse);
+    if let Some(bundle) = bundle {
         let (bundle, ring) = bundle.refine(&window[..chunk_end], chunk_start, snapshot, is_last, 0);
         let start = writer.checkpoint();
         bundle.write_best(writer, &window[..chunk_end], is_last, length, 0);

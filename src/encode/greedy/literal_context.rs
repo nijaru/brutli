@@ -10,8 +10,8 @@ impl EncodingBundle {
         self.commands
             .iter()
             .flat_map(|cmd| {
-                let start = cmd.parsed.insert_start;
-                start..start + cmd.parsed.insert_length
+                let start = cmd.insert_start as usize;
+                start..start + cmd.insert_length as usize
             })
             .chain(self.tail_start..end)
     }

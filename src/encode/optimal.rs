@@ -14,6 +14,8 @@ use super::match_length;
 // Bound the predecessor graph independently of WBITS and the metablock size.
 const HORIZON: usize = 1 << 18;
 const BIT: i64 = 256;
+const LENGTH_BITS: u32 = 19;
+const LENGTH_MASK: u32 = (1 << LENGTH_BITS) - 1;
 
 pub(super) struct Costs {
     literals: Vec<i64>,
@@ -63,8 +65,9 @@ struct Node {
     previous: u32,
     distance: u32,
     distance_code: u32,
-    length: u32,
-    length_code: u32,
+    // Copy length in the low bits; zero means the copy length is also the
+    // length code, otherwise this stores a dictionary length code.
+    length_and_code: u32,
     recent: [u32; 4],
 }
 
@@ -74,8 +77,7 @@ impl Node {
         previous: 0,
         distance: 0,
         distance_code: 0,
-        length: 0,
-        length_code: 0,
+        length_and_code: 0,
         recent: [0; 4],
     };
 }
@@ -84,7 +86,7 @@ struct Search<'a> {
     config: EncoderConfig,
     costs: &'a Costs,
     nodes: Vec<Node>,
-    literal_cost: Vec<i64>,
+    literal_cost: Vec<i32>,
 }
 
 impl Search<'_> {
@@ -98,14 +100,15 @@ impl Search<'_> {
             ..Node::EMPTY
         };
         self.literal_cost.clear();
-        let mut cumulative = 0;
+        let mut cumulative = 0_i64;
         self.literal_cost.push(0);
         for (i, &byte) in bytes.iter().enumerate() {
             let tree = self.costs.contexts.as_ref().map_or(0, |map| {
                 usize::from(map[super::utf8_context_id(input, base + i)])
             });
             cumulative += self.costs.literals[tree * 256 + usize::from(byte)];
-            self.literal_cost.push(cumulative);
+            self.literal_cost
+                .push(i32::try_from(cumulative).expect("horizon literal cost fits i32"));
         }
     }
 
@@ -118,12 +121,13 @@ impl Search<'_> {
         code: usize,
     ) {
         let end = pos + candidate.length;
+        debug_assert!(candidate.length < 1 << LENGTH_BITS && candidate.length_code < 1 << 8);
         let copy_code = candidate.effective_length_code();
         let command = ExplicitCommand::for_insert_and_copy_code(insert, copy_code, code == 0);
         let mut cost = self.nodes[start].cost
             + self.costs.commands[usize::from(command.symbol)]
             + BIT * i64::from(command.extra_bit_count())
-            - (self.literal_cost[end] - self.literal_cost[pos]);
+            - i64::from(self.literal_cost[end] - self.literal_cost[pos]);
         if command.requires_distance() {
             let dist = DistanceCode::for_code(
                 code,
@@ -146,8 +150,8 @@ impl Search<'_> {
             previous: start as u32,
             distance: candidate.distance as u32,
             distance_code: code as u32,
-            length: candidate.length as u32,
-            length_code: copy_code as u32,
+            length_and_code: candidate.length as u32
+                | (candidate.length_code as u32) << LENGTH_BITS,
             recent,
         };
     }
@@ -183,16 +187,21 @@ impl Search<'_> {
             } else {
                 base + from
             };
-            let copy_length = node.length as usize;
+            let copy_length = (node.length_and_code & LENGTH_MASK) as usize;
+            let length_code = node.length_and_code >> LENGTH_BITS;
             let position = base + end - copy_length;
             let distance = node.distance as usize;
             result.commands.push(MatchCommand {
-                insert_start,
-                insert_length: position - insert_start,
-                copy_length,
-                copy_length_code: node.length_code as usize,
-                distance,
-                distance_code: node.distance_code as usize,
+                insert_start: insert_start as u32,
+                insert_length: (position - insert_start) as u32,
+                copy_length: copy_length as u32,
+                copy_length_code: if length_code == 0 {
+                    copy_length as u32
+                } else {
+                    length_code
+                },
+                distance: distance as u32,
+                distance_code: node.distance_code,
             });
             end = from;
         }
@@ -378,23 +387,31 @@ mod tests {
         let mut cache = RecentDistances::default();
         let mut end = 0;
         for cmd in &parse.commands {
-            assert_eq!(cmd.insert_start, end);
-            let pos = end + cmd.insert_length;
+            let insert_start = cmd.insert_start as usize;
+            let insert_length = cmd.insert_length as usize;
+            let copy_length = cmd.copy_length as usize;
+            let distance = cmd.distance as usize;
+            assert_eq!(insert_start, end);
+            let pos = end + insert_length;
             let limit = pos.min(config.max_backward_distance());
-            assert!(cmd.distance <= limit);
-            assert_eq!(cmd.distance_code, cache.compute_code(cmd.distance, limit));
-            if cmd.distance_code != 0 {
-                cache.push(cmd.distance);
-            }
-            end = pos + cmd.copy_length;
+            assert!(distance <= limit);
             assert_eq!(
-                &input[pos..end],
-                &input[pos - cmd.distance..end - cmd.distance]
+                cmd.distance_code as usize,
+                cache.compute_code(distance, limit)
             );
+            if cmd.distance_code != 0 {
+                cache.push(distance);
+            }
+            end = pos + copy_length;
+            assert_eq!(&input[pos..end], &input[pos - distance..end - distance]);
         }
-        assert!(parse.commands.iter().any(
-            |cmd| cmd.insert_start < HORIZON && cmd.insert_start + cmd.insert_length >= HORIZON
-        ));
+        assert!(
+            parse
+                .commands
+                .iter()
+                .any(|cmd| (cmd.insert_start as usize) < HORIZON
+                    && (cmd.insert_start + cmd.insert_length) as usize >= HORIZON)
+        );
         assert_eq!(parse.tail_start, end);
         assert_eq!(ring, cache.values());
     }
