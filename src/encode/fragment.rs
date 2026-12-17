@@ -694,6 +694,15 @@ fn emit_fragment_metablock(
     command_code.write_tree(&mut compressed, COMMAND_ALPHABET_SIZE);
     distance_code.write_tree(&mut compressed, distance_alphabet);
 
+    // Headers and literals alone can rule out compression. Skip the symbol
+    // writes in that case; command and distance bits can only add to the cost.
+    let stored_bits = stored_chunk_bits(end - start);
+    if compressed.bit_len() + literal_code.data_bits(&literal_frequencies) >= stored_bits {
+        ring.restore(ring_snapshot);
+        write_uncompressed_metablock(writer, &fragment[start..end]);
+        return;
+    }
+
     for item in &encoded {
         match &item.command {
             WireCommand::Tail(insert) => {
@@ -714,7 +723,7 @@ fn emit_fragment_metablock(
         }
     }
 
-    if compressed.bit_len() < stored_chunk_bits(end - start) {
+    if compressed.bit_len() < stored_bits {
         writer.append_writer(compressed);
     } else {
         ring.restore(ring_snapshot);
