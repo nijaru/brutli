@@ -1,13 +1,12 @@
 use super::bit_reader::BitReader;
 use super::compressed_header::CompressedHeader;
+use super::distance::distance_alphabet_size;
 use super::prefix_code::PrefixCode;
 use super::prefix_code_decoder::PrefixCodeDecoderError;
 use super::tree_group::TreeGroupDecoder;
 
 const LITERAL_ALPHABET_SIZE: u16 = 256;
 const COMMAND_ALPHABET_SIZE: u16 = 704;
-const DISTANCE_SHORT_CODES: u16 = 16;
-const MAX_DISTANCE_BITS: u16 = 24;
 
 #[derive(Debug)]
 pub(super) struct CompressedTrees {
@@ -109,14 +108,6 @@ impl CompressedTreesDecoder {
             }
         }
     }
-}
-
-fn distance_alphabet_size(distance_postfix_bits: u8, num_direct_distance_codes: u16) -> u16 {
-    debug_assert!(distance_postfix_bits <= 3);
-    debug_assert!(num_direct_distance_codes <= 120);
-    DISTANCE_SHORT_CODES
-        + num_direct_distance_codes
-        + (MAX_DISTANCE_BITS << (distance_postfix_bits + 1))
 }
 
 #[cfg(test)]

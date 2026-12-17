@@ -101,7 +101,7 @@ impl History {
 
     /// Copy from the logical concatenation of the retained ring and output.
     /// Once the source reaches this call, expand directly in the destination.
-    #[inline]
+    #[inline(always)]
     pub(super) fn copy_at(
         &self,
         output: &mut [u8],

@@ -86,17 +86,31 @@ impl RecentDistances {
         if symbol < SHORT_CODE_COUNT {
             return self.resolve_short(symbol).map(Some);
         }
-        if symbol >= distance_alphabet_size(postfix_bits, direct_codes) {
-            return Err(DistanceError::InvalidSymbol);
-        }
         let raw = symbol - SHORT_CODE_COUNT;
+        // With the default distance alphabet, no low bits need to be
+        // separated and the decoded range starts at distance one.
+        if postfix_bits == 0 && direct_codes == 0 {
+            return Self::read_distance(raw, 0, 0, read);
+        }
         if raw < direct_codes {
             return Ok(Some(usize::from(raw) + 1));
         }
-        let code = raw - direct_codes;
+        Self::read_distance(raw - direct_codes, postfix_bits, direct_codes, read)
+    }
+
+    #[inline(always)]
+    fn read_distance(
+        code: u16,
+        postfix_bits: u8,
+        direct_codes: u16,
+        read: impl FnOnce(u32) -> Option<u64>,
+    ) -> Result<Option<usize>, DistanceError> {
         let high = code >> postfix_bits;
         let bits = 1 + (high >> 1);
-        debug_assert!(bits <= MAX_DISTANCE_BITS);
+        // Each extra-bit width has two prefixes per postfix value.
+        if bits > MAX_DISTANCE_BITS {
+            return Err(DistanceError::InvalidSymbol);
+        }
         let Some(extra) = read(u32::from(bits)) else {
             return Ok(None);
         };
@@ -111,9 +125,15 @@ impl RecentDistances {
     }
 }
 
-fn distance_alphabet_size(postfix_bits: u8, direct_codes: u16) -> u16 {
-    debug_assert!(postfix_bits <= 3);
-    SHORT_CODE_COUNT + direct_codes + (48 << postfix_bits)
+pub(super) fn distance_alphabet_size(
+    distance_postfix_bits: u8,
+    num_direct_distance_codes: u16,
+) -> u16 {
+    debug_assert!(distance_postfix_bits <= 3);
+    debug_assert!(num_direct_distance_codes <= 120);
+    SHORT_CODE_COUNT
+        + num_direct_distance_codes
+        + (MAX_DISTANCE_BITS << (distance_postfix_bits + 1))
 }
 
 #[cfg(test)]
@@ -199,14 +219,28 @@ mod tests {
     }
 
     #[test]
-    fn validates_dynamic_alphabet() {
-        assert_eq!(distance_alphabet_size(0, 0), 64);
-        assert_eq!(distance_alphabet_size(3, 120), 520);
-
+    fn accepts_exactly_the_declared_distance_alphabet() {
         let recent = RecentDistances::default();
-        assert!(matches!(
-            recent.decode(520, 3, 120, &mut BitReader::default(), &[], &mut 0),
-            Err(DistanceError::InvalidSymbol)
-        ));
+        for postfix in 0..=3 {
+            for direct in (0..16).map(|n| n << postfix) {
+                let end = distance_alphabet_size(postfix, direct);
+                for symbol in 16..end {
+                    let distance = recent
+                        .decode_with(symbol, postfix, direct, |bits| {
+                            assert!((1..=24).contains(&bits));
+                            Some((1 << bits) - 1)
+                        })
+                        .unwrap()
+                        .unwrap();
+                    assert!(distance > 0);
+                }
+                for symbol in [end, u16::MAX] {
+                    assert_eq!(
+                        recent.decode_with(symbol, postfix, direct, |_| panic!("invalid prefix")),
+                        Err(DistanceError::InvalidSymbol)
+                    );
+                }
+            }
+        }
     }
 }
