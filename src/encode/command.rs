@@ -37,8 +37,8 @@ pub(super) struct ExplicitCommand {
 
 impl InsertCommand {
     pub(super) fn for_length(length: usize) -> Self {
-        let insert = length_code(length, &INSERT_BASE, &INSERT_EXTRA_BITS);
-        let copy = length_code(4, &COPY_BASE, &COPY_EXTRA_BITS);
+        let insert = INSERT.encode(length);
+        let copy = COPY.encode(4);
         let symbol = combine_length_codes(insert.code, copy.code, false);
         Self {
             symbol,
@@ -67,8 +67,8 @@ impl ExplicitCommand {
         copy_length_code: usize,
         use_last_distance: bool,
     ) -> Self {
-        let insert = length_code(insert_length, &INSERT_BASE, &INSERT_EXTRA_BITS);
-        let copy = length_code(copy_length_code, &COPY_BASE, &COPY_EXTRA_BITS);
+        let insert = INSERT.encode(insert_length);
+        let copy = COPY.encode(copy_length_code);
         let symbol = combine_length_codes(insert.code, copy.code, use_last_distance);
         Self {
             symbol,
@@ -91,20 +91,49 @@ impl ExplicitCommand {
     }
 }
 
-fn length_code(length: usize, bases: &[usize; 24], extra_bits: &[u8; 24]) -> LengthCode {
-    let code = bases
-        .iter()
-        .zip(extra_bits.iter().copied())
-        .position(|(&base, bits)| {
-            let range = 1_usize << bits;
-            length >= base && length - base < range
-        })
-        .expect("RFC 7932 length code covers the requested length");
+// The parser prices many more commands than it emits. Resolve common
+// lengths by lookup without duplicating the RFC length ranges.
+struct LengthAlphabet {
+    bases: [usize; 24],
+    extra_bits: [u8; 24],
+    short: [u8; 256],
+}
 
-    LengthCode {
-        code,
-        extra: (length - bases[code]) as u32,
-        extra_bits: extra_bits[code],
+const INSERT: LengthAlphabet = LengthAlphabet::new(INSERT_BASE, INSERT_EXTRA_BITS);
+const COPY: LengthAlphabet = LengthAlphabet::new(COPY_BASE, COPY_EXTRA_BITS);
+
+impl LengthAlphabet {
+    const fn new(bases: [usize; 24], extra_bits: [u8; 24]) -> Self {
+        let mut short = [0; 256];
+        let mut length = bases[0];
+        let mut code = 0;
+        while length < short.len() {
+            if length == bases[code + 1] {
+                code += 1;
+            }
+            short[length] = code as u8;
+            length += 1;
+        }
+        Self {
+            bases,
+            extra_bits,
+            short,
+        }
+    }
+
+    #[inline]
+    fn encode(&self, length: usize) -> LengthCode {
+        debug_assert!(length >= self.bases[0] && length <= 1 << 24);
+        let code = if let Some(&short) = self.short.get(length) {
+            usize::from(short)
+        } else {
+            self.bases.partition_point(|&base| base <= length) - 1
+        };
+        LengthCode {
+            code,
+            extra: (length - self.bases[code]) as u32,
+            extra_bits: self.extra_bits[code],
+        }
     }
 }
 
@@ -131,6 +160,22 @@ fn write_length_extra(writer: &mut BitWriter, code: LengthCode) {
 mod tests {
     use super::{ExplicitCommand, InsertCommand};
     use crate::encode::bit_writer::BitWriter;
+
+    #[test]
+    fn short_lookup_and_long_search_agree_with_length_ranges() {
+        for alphabet in [&super::INSERT, &super::COPY] {
+            for (index, &base) in alphabet.bases.iter().enumerate() {
+                let last = base + (1 << alphabet.extra_bits[index]) - 1;
+                for length in [base, last.min(1 << 24), 255, 256] {
+                    if (base..=last).contains(&length) {
+                        let encoded = alphabet.encode(length);
+                        assert_eq!(encoded.code, index);
+                        assert_eq!(encoded.extra as usize, length - base);
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn insert_commands_match_reference_length_combination() {
