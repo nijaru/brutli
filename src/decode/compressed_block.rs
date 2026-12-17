@@ -365,6 +365,8 @@ impl CompressedBlock {
         })
     }
 
+    // Keep ordinary match setup in the command loop alongside the short copy.
+    #[inline(always)]
     fn begin_copy(
         &mut self,
         copy_length: usize,

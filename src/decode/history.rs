@@ -136,6 +136,18 @@ impl History {
                 return Ok(count);
             }
         }
+        Ok(self.copy_general(output, start, distance, count))
+    }
+
+    // Keep the ring splits and overlapping expansion out of the command loop.
+    #[inline(never)]
+    fn copy_general(
+        &self,
+        output: &mut [u8],
+        start: usize,
+        distance: usize,
+        count: usize,
+    ) -> usize {
         let produced = count.min(output.len() - start);
         let end = start + produced;
         let mut pos = start;
@@ -155,7 +167,7 @@ impl History {
                 pos += len;
             }
         }
-        Ok(produced)
+        produced
     }
 
     #[cfg(test)]
