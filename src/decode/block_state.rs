@@ -5,7 +5,8 @@ use super::block_partition::{BlockLengthDecoder, BlockPartition};
 pub(super) struct BlockState {
     current_type: u16,
     previous_types: [u16; 2],
-    remaining: Option<usize>,
+    // A single-type partition has no length or switch codes.
+    remaining: usize,
     length_decoder: BlockLengthDecoder,
     switch_pending: bool,
 }
@@ -15,7 +16,7 @@ impl BlockState {
         Self {
             current_type: 0,
             previous_types: [1, 0],
-            remaining: partition.first_length,
+            remaining: partition.first_length.unwrap_or(usize::MAX),
             length_decoder: BlockLengthDecoder::default(),
             switch_pending: false,
         }
@@ -29,11 +30,7 @@ impl BlockState {
         input: &[u8],
         cursor: &mut usize,
     ) -> Option<u16> {
-        if partition.num_types == 1 {
-            return Some(0);
-        }
-
-        if self.remaining.is_some_and(|remaining| remaining != 0) {
+        if self.remaining != 0 {
             return Some(self.current_type);
         }
 
@@ -47,6 +44,13 @@ impl BlockState {
         input: &[u8],
         cursor: &mut usize,
     ) -> Option<u16> {
+        // A dictionary transform can emit no bytes, so even a finite
+        // metablock length need not bound the number of commands. Renew
+        // a single-type run without ever reading a switch from the stream.
+        if partition.num_types == 1 {
+            self.remaining = usize::MAX;
+            return Some(0);
+        }
         if !self.switch_pending {
             let type_code = partition
                 .type_code
@@ -65,25 +69,21 @@ impl BlockState {
         let length = self
             .length_decoder
             .decode(length_code, reader, input, cursor)?;
-        self.remaining = Some(length);
+        self.remaining = length;
         self.switch_pending = false;
         Some(self.current_type)
     }
 
-    pub(super) fn consume(&mut self, partition: &BlockPartition, count: usize) {
-        if partition.num_types == 1 {
-            return;
-        }
-
-        let remaining = self
-            .remaining
-            .as_mut()
-            .expect("multi-type partition has a finite current block");
-        assert!(count <= *remaining, "consumed past the current block");
-        *remaining -= count;
+    pub(super) fn consume(&mut self, count: usize) {
+        debug_assert!(count <= self.remaining);
+        self.remaining -= count;
     }
 
-    pub(super) fn remaining(&self) -> Option<usize> {
+    pub(super) fn block_type(&self) -> usize {
+        usize::from(self.current_type)
+    }
+
+    pub(super) fn remaining(&self) -> usize {
         self.remaining
     }
 }
@@ -164,16 +164,16 @@ mod tests {
             state.current(&partition, &mut reader, &[], &mut cursor),
             Some(0)
         );
-        assert_eq!(state.remaining(), Some(2));
-        state.consume(&partition, 1);
-        assert_eq!(state.remaining(), Some(1));
+        assert_eq!(state.remaining(), 2);
+        state.consume(1);
+        assert_eq!(state.remaining(), 1);
     }
 
     #[test]
     fn switches_type_and_decodes_next_length() {
         let partition = partition();
         let mut state = BlockState::new(&partition);
-        state.consume(&partition, 2);
+        state.consume(2);
 
         let mut bits = Bits::default();
         bits.push(0b10, 2); // canonical symbol 1: most recent + 1
@@ -186,7 +186,7 @@ mod tests {
             state.current(&partition, &mut reader, &input, &mut cursor),
             Some(1)
         );
-        assert_eq!(state.remaining(), Some(3));
+        assert_eq!(state.remaining(), 3);
     }
 
     #[test]
@@ -198,7 +198,7 @@ mod tests {
             first_length: Some(1),
         };
         let mut state = BlockState::new(&partition);
-        state.consume(&partition, 1);
+        state.consume(1);
 
         let mut reader = BitReader::default();
         let mut first_cursor = 0;
@@ -213,7 +213,7 @@ mod tests {
             state.current(&partition, &mut reader, &[0x12, 0, 0], &mut second_cursor,),
             Some(1)
         );
-        assert_eq!(state.remaining(), Some(16625 + 0x1234));
+        assert_eq!(state.remaining(), 16625 + 0x1234);
     }
 
     #[test]
@@ -232,7 +232,12 @@ mod tests {
             state.current(&partition, &mut reader, &[0xff], &mut cursor),
             Some(0)
         );
-        state.consume(&partition, 1_000_000);
+        state.consume(usize::MAX);
+        assert_eq!(
+            state.current(&partition, &mut reader, &[0xff], &mut cursor),
+            Some(0)
+        );
+        assert_eq!(state.remaining(), usize::MAX);
         assert_eq!(cursor, 0);
     }
 }
