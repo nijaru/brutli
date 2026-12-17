@@ -1,45 +1,71 @@
-use super::{EncodingBundle, LiteralContextPlan, SplitResult, estimate_entropy, utf8_context_id};
+use super::block_split::BlockSplit;
+use super::{EncodingBundle, SplitResult, estimate_entropy, utf8_context_id};
 
-// Approximate the price of opening another tree during clustering only.
-// The final decision includes the serialized trees and context map.
 const NEW_TREE_BITS: f64 = 128.0;
+// Bound traceback storage. Larger metablocks can still reuse the greedy split.
+const MAX_SEGMENT_LITERALS: usize = 1 << 18;
 
 impl EncodingBundle {
-    pub(super) fn adaptive_literals(
-        &self,
-        input: &[u8],
-    ) -> Option<(LiteralContextPlan, SplitResult)> {
+    fn literal_positions(&self, end: usize) -> impl Iterator<Item = usize> + '_ {
+        self.commands
+            .iter()
+            .flat_map(|cmd| {
+                let start = cmd.parsed.insert_start;
+                start..start + cmd.parsed.insert_length
+            })
+            .chain(self.tail_start..end)
+    }
+
+    pub(super) fn global_literals(&self, input: &[u8]) -> Option<(Vec<u8>, SplitResult)> {
         let length = self.literal_frequencies.iter().sum::<usize>();
         if length < 512 {
             return None;
         }
-        let mut histograms = vec![vec![0usize; 256]; 64];
-        for range in self
-            .commands
-            .iter()
-            .map(|cmd| {
-                let start = cmd.parsed.insert_start;
-                start..start + cmd.parsed.insert_length
-            })
-            .chain(std::iter::once(self.tail_start..input.len()))
-        {
-            for pos in range {
-                histograms[utf8_context_id(input, pos)][usize::from(input[pos])] += 1;
-            }
+        let mut histograms = vec![vec![0; 256]; 64];
+        for pos in self.literal_positions(input.len()) {
+            histograms[utf8_context_id(input, pos)][usize::from(input[pos])] += 1;
         }
-        cluster(histograms, length)
+        let (map, groups) = cluster(histograms)?;
+        Some((map, SplitResult::single_block(length, groups)))
+    }
+
+    pub(super) fn regional_literals(&self, input: &[u8]) -> Option<(Vec<u8>, SplitResult)> {
+        // Only pay for regional models when the initial splitter detected
+        // a distribution change. Cluster across types so they can share trees.
+        let initial = &self.splits.literal.split;
+        if initial.num_types() < 2 {
+            return None;
+        }
+        let length = self.literal_frequencies.iter().sum::<usize>();
+        let split = if length <= MAX_SEGMENT_LITERALS {
+            let data: Vec<_> = self
+                .literal_positions(input.len())
+                .map(|pos| input[pos])
+                .collect();
+            BlockSplit::segment(&data)?
+        } else if initial.num_types() <= 16 {
+            initial.clone()
+        } else {
+            return None;
+        };
+        let mut histograms = vec![vec![0; 256]; 64 * split.num_types()];
+        for (pos, block) in self
+            .literal_positions(input.len())
+            .zip(split.symbol_types())
+        {
+            histograms[block * 64 + utf8_context_id(input, pos)][usize::from(input[pos])] += 1;
+        }
+        let (map, histograms) = cluster(histograms)?;
+        Some((map, SplitResult { split, histograms }))
     }
 }
 
 // Start with the most frequent contexts so sparse rows can join an established
 // distribution. Unseen contexts default to the most frequent context's tree.
-fn cluster(
-    histograms: Vec<Vec<usize>>,
-    length: usize,
-) -> Option<(LiteralContextPlan, SplitResult)> {
+fn cluster(histograms: Vec<Vec<usize>>) -> Option<(Vec<u8>, Vec<Vec<usize>>)> {
     let mut order: Vec<_> = histograms.into_iter().enumerate().collect();
     order.sort_by_cached_key(|(_, h)| std::cmp::Reverse(h.iter().sum::<usize>()));
-    let mut map = [0; 64];
+    let mut map = vec![0; order.len()];
     let mut groups: Vec<Vec<usize>> = Vec::new();
     let mut costs = Vec::new();
     for (id, row) in order {
@@ -60,7 +86,7 @@ fn cluster(
                 index = i;
             }
         }
-        map[id] = index as u8;
+        map[id] = u8::try_from(index).ok()?;
         if index == groups.len() {
             costs.push(row_bits);
             groups.push(row);
@@ -71,13 +97,7 @@ fn cluster(
             costs[index] += best;
         }
     }
-    let count = groups.len();
-    (count > 1).then(|| {
-        (
-            LiteralContextPlan { count, map },
-            SplitResult::single_block(length, groups),
-        )
-    })
+    (groups.len() > 1).then_some((map, groups))
 }
 
 #[cfg(test)]
@@ -91,14 +111,14 @@ mod tests {
         rows[17][0] = 450;
         rows[17][1] = 1;
         rows[60][255] = 900;
-        let (plan, split) = cluster(rows, 2351).unwrap();
-        assert_eq!(plan.count, 2);
-        assert_eq!(plan.map[3], plan.map[17]);
-        assert_ne!(plan.map[3], plan.map[60]);
-        assert_eq!(plan.map[0], plan.map[3]);
-        let shared = &split.histograms[usize::from(plan.map[3])];
+        let (map, groups) = cluster(rows).unwrap();
+        assert_eq!(groups.len(), 2);
+        assert_eq!(map[3], map[17]);
+        assert_ne!(map[3], map[60]);
+        assert_eq!(map[0], map[3]);
+        let shared = &groups[usize::from(map[3])];
         assert_eq!(&shared[..2], &[1450, 1]);
-        assert_eq!(split.histograms[usize::from(plan.map[60])][255], 900);
+        assert_eq!(groups[usize::from(map[60])][255], 900);
     }
 
     #[test]
@@ -106,6 +126,6 @@ mod tests {
         let mut rows = vec![vec![0; 256]; 64];
         rows[0][0] = 1024;
         rows[1][255] = 2;
-        assert!(cluster(rows, 1026).is_none());
+        assert!(cluster(rows).is_none());
     }
 }

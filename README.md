@@ -91,9 +91,11 @@ and window bits (`10..=24`).
 
 Qualities 5–9 share a greedy parser. Qualities 10 and 11 use a bounded
 shortest-path search and group literal contexts by the bytes left after
-matching. Quality 11 uses the resulting symbol costs in a wider second
-search. The encoder compares actual bit counts, including headers, before
-choosing a parse. These settings trade speed and memory for smaller output.
+matching. Quality 11 uses those symbol costs in a wider second search.
+When literal frequencies change across the input, both qualities also try
+switching trees between regions. The encoder compares actual bit counts,
+including headers, before choosing a parse. These settings trade speed and
+memory for smaller output.
 
 `EncoderMode::Font` selects Brotli's font distance parameters; other modes
 currently share the generic encoder path.

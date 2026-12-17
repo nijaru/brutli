@@ -61,7 +61,8 @@ struct GreedySplits {
 /// the chunk as a single-tree or block-split metablock.
 struct EncodingBundle {
     config: EncoderConfig,
-    literal_context: LiteralContextPlan,
+    // Empty for one tree per block type; otherwise 64 tree IDs per type.
+    literal_map: Vec<u8>,
     commands: Vec<EncodedMatch>,
     tail_start: usize,
     tail_command: Option<InsertCommand>,
@@ -194,7 +195,7 @@ fn build_bundle(
 
     Some(EncodingBundle {
         config,
-        literal_context,
+        literal_map: literal_context.expand(splits.literal.histograms.len()),
         commands: encoded,
         tail_start,
         tail_command,
@@ -311,12 +312,11 @@ impl EncodingBundle {
         for _ in 0..literal_split.num_types() {
             writer.write_bits(LiteralContextMode::Utf8 as u64, 2);
         }
-        write_literal_context_map(
-            writer,
-            literal_split.num_types(),
-            literal_codes.len(),
-            &self.literal_context,
-        )?;
+        if self.literal_map.is_empty() {
+            write_trivial_context_map(writer, literal_codes.len(), 6)?;
+        } else {
+            write_context_map(writer, &self.literal_map, literal_codes.len())?;
+        }
         write_trivial_context_map(writer, distance_codes.len(), 2)?;
 
         for code in &literal_codes {
@@ -343,7 +343,7 @@ impl EncodingBundle {
                 input,
                 encoded.parsed.insert_start,
                 encoded.parsed.insert_start + encoded.parsed.insert_length,
-                &self.literal_context,
+                &self.literal_map,
             );
             if let Some(distance) = encoded.distance {
                 let distance_tree = distance_cursor.before_symbol(writer);
@@ -363,7 +363,7 @@ impl EncodingBundle {
                 input,
                 self.tail_start,
                 input.len(),
-                &self.literal_context,
+                &self.literal_map,
             );
         }
 
@@ -404,23 +404,17 @@ impl EncodingBundle {
                 &bundle.command_frequencies,
                 &bundle.distance_frequencies,
             );
-            // With multiple block types the tree also depends on the literal
-            // index, which changes as the search tries different copy lengths.
-            if bundle.literal_context.count > 1
-                && bundle.splits.literal.histograms.len() == bundle.literal_context.count
-            {
-                costs.set_contexts(
-                    bundle.literal_context.map,
-                    &bundle.splits.literal.histograms,
-                );
+            if let Ok(map) = bundle.literal_map.as_slice().try_into() {
+                costs.set_contexts(map, &bundle.splits.literal.histograms);
             }
             costs
         };
+        let mut costs = prices(&self);
         let mut best = self;
         let mut bits = size(&best);
         let mut distances = None;
         for &pass in passes {
-            let (parse, ring) = optimal::parse(input, start, config, initial, &prices(&best), pass);
+            let (parse, ring) = optimal::parse(input, start, config, initial, &costs, pass);
             if parse.commands.is_empty() {
                 break;
             }
@@ -430,16 +424,31 @@ impl EncodingBundle {
                 break;
             };
             let mut candidate_bits = size(&candidate);
-            if let Some((plan, split)) = candidate.adaptive_literals(input) {
-                let old_plan = std::mem::replace(&mut candidate.literal_context, plan);
+            let regional = candidate.regional_literals(input);
+            let choose = |candidate: &mut Self, current: usize, (map, split)| {
+                let old_map = std::mem::replace(&mut candidate.literal_map, map);
                 let old_split = std::mem::replace(&mut candidate.splits.literal, split);
-                let bits = size(&candidate);
-                if bits < candidate_bits {
-                    candidate_bits = bits;
-                } else {
-                    candidate.literal_context = old_plan;
-                    candidate.splits.literal = old_split;
+                let trial = size(candidate);
+                if trial < current {
+                    return trial;
                 }
+                candidate.literal_map = old_map;
+                candidate.splits.literal = old_split;
+                current
+            };
+            if let Some(global) = candidate.global_literals(input) {
+                candidate_bits = choose(&mut candidate, candidate_bits, global);
+            }
+            // Reprice before regional selection: block switches are indexed by
+            // literal count, which is not stable across alternative parses.
+            if matches!(pass, optimal::Pass::Initial)
+                && config.quality() == 11
+                && candidate_bits < bits
+            {
+                costs = prices(&candidate);
+            }
+            if let Some(regional) = regional {
+                candidate_bits = choose(&mut candidate, candidate_bits, regional);
             }
             if candidate_bits < bits {
                 best = candidate;
@@ -739,24 +748,16 @@ fn collect_literals(
     }
 }
 
-fn write_literal_context_map(
-    writer: &mut BitWriter,
-    block_types: usize,
-    literal_trees: usize,
-    context_plan: &LiteralContextPlan,
-) -> Option<()> {
-    if context_plan.count == 1 {
-        return write_trivial_context_map(writer, literal_trees, 6);
-    }
-
-    let mut map = Vec::with_capacity(block_types * 64);
-    for block_type in 0..block_types {
-        let tree_offset = block_type * context_plan.count;
-        for &context in &context_plan.map {
-            map.push(u8::try_from(tree_offset + usize::from(context)).ok()?);
+impl LiteralContextPlan {
+    fn expand(&self, trees: usize) -> Vec<u8> {
+        if self.count == 1 {
+            return Vec::new();
         }
+        (0..trees)
+            .step_by(self.count)
+            .flat_map(|offset| self.map.map(|id| (offset + usize::from(id)) as u8))
+            .collect()
     }
-    write_context_map(writer, &map, literal_trees)
 }
 
 fn prefix_codes(histograms: &[Vec<usize>], alphabet_size: u16) -> Option<Vec<PrefixEncoding>> {
@@ -790,16 +791,15 @@ fn write_split_literal_range(
     input: &[u8],
     start: usize,
     end: usize,
-    context_plan: &LiteralContextPlan,
+    map: &[u8],
 ) {
     for position in start..end {
         let block_type = cursor.before_symbol(writer);
-        let context = if context_plan.count == 1 {
-            0
+        let tree = if map.is_empty() {
+            block_type
         } else {
-            context_plan.map[utf8_context_id(input, position)]
+            usize::from(map[block_type * 64 + utf8_context_id(input, position)])
         };
-        let tree = block_type * context_plan.count + usize::from(context);
         codes[tree].write_symbol(writer, u16::from(input[position]));
     }
 }
@@ -815,6 +815,40 @@ mod tests {
 
     fn default_config() -> EncoderConfig {
         EncoderConfig::new(DEFAULT_WINDOW_BITS, 5, crate::EncoderMode::Generic).unwrap()
+    }
+
+    #[test]
+    fn regional_context_map_switches_inside_insert_runs() {
+        use super::{BitWriter, MatchCommand, build_bundle, write_window_bits};
+        let mut input = b"abcd".repeat(1024);
+        input.extend(b"wxyz".repeat(1024));
+        input.extend(b"abcd".repeat(1024));
+        // The copy straddles neither boundary. The first switch is in the
+        // initial insert, the second in the trailing insert-only command.
+        let command = MatchCommand {
+            insert_start: 0,
+            insert_length: 6000,
+            copy_length: 100,
+            copy_length_code: 100,
+            distance: 4,
+            distance_code: 0,
+        };
+        let config = default_config();
+        let mut bundle = build_bundle(&input, 0, config, &[command], 6100).unwrap();
+        (bundle.literal_map, bundle.splits.literal) = bundle.regional_literals(&input).unwrap();
+        assert_eq!(bundle.literal_map.len(), 128);
+        let mut writer = BitWriter::default();
+        write_window_bits(&mut writer, config.window_bits());
+        bundle
+            .write_split(&mut writer, &input, true, input.len())
+            .unwrap();
+        let mut decoded = vec![0; input.len() + 1];
+        let info = brotli_decompressor::brotli_decode(&writer.finish(), &mut decoded);
+        assert!(matches!(
+            info.result,
+            brotli_decompressor::BrotliResult::ResultSuccess
+        ));
+        assert_eq!(&decoded[..info.decoded_size], input);
     }
 
     #[test]

@@ -78,6 +78,21 @@ pub(super) struct GreedyBlockSplitter {
     merge_last_count: usize,
 }
 
+mod segment;
+
+impl BlockSplit {
+    pub(super) fn num_types(&self) -> usize {
+        self.num_types
+    }
+
+    pub(super) fn symbol_types(&self) -> impl Iterator<Item = usize> + '_ {
+        self.types
+            .iter()
+            .zip(&self.lengths)
+            .flat_map(|(&t, &n)| std::iter::repeat_n(usize::from(t), n))
+    }
+}
+
 impl SplitResult {
     pub(super) fn single_block(length: usize, histograms: Vec<Vec<usize>>) -> Self {
         Self {
