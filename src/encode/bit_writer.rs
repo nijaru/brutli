@@ -5,7 +5,32 @@ pub(super) struct BitWriter {
     used: u8,
 }
 
+/// An append-only position, valid until the writer is drained or rewound past it.
+pub(super) struct Checkpoint {
+    bytes: usize,
+    pending: u64,
+    used: u8,
+}
+
 impl BitWriter {
+    pub(super) fn checkpoint(&self) -> Checkpoint {
+        Checkpoint {
+            bytes: self.bytes.len(),
+            pending: self.pending,
+            used: self.used,
+        }
+    }
+
+    pub(super) fn bits_since(&self, start: &Checkpoint) -> usize {
+        self.bit_len() - (start.bytes * 8 + usize::from(start.used))
+    }
+
+    pub(super) fn rewind(&mut self, start: Checkpoint) {
+        self.bytes.truncate(start.bytes);
+        self.pending = start.pending;
+        self.used = start.used;
+    }
+
     pub(super) fn write_bits(&mut self, mut value: u64, mut count: u8) {
         if count == 0 {
             return;
@@ -43,21 +68,6 @@ impl BitWriter {
 
     pub(super) fn bit_len(&self) -> usize {
         self.bytes.len() * 8 + usize::from(self.used)
-    }
-
-    /// Appends every bit written to `other`, preserving bit alignment.
-    pub(super) fn append_writer(&mut self, other: BitWriter) {
-        let BitWriter {
-            bytes,
-            pending,
-            used,
-        } = other;
-        for byte in bytes {
-            self.write_bits(u64::from(byte), 8);
-        }
-        if used > 0 {
-            self.write_bits(pending & low_mask(used), used);
-        }
     }
 
     /// Copies completed bytes into `output`, retaining any that do not fit.
@@ -180,17 +190,28 @@ mod tests {
     }
 
     #[test]
-    fn append_writer_preserves_bit_alignment() {
-        let mut writer = BitWriter::default();
-        writer.write_bits(0b101, 3);
+    fn nested_rewinds_restore_partial_words() {
+        for offset in 0..64 {
+            let mut writer = BitWriter::default();
+            writer.write_bits(42, 64);
+            writer.write_bits(u64::MAX, offset);
+            let outer = writer.checkpoint();
+            writer.write_bits(7, 3);
+            let inner = writer.checkpoint();
+            writer.write_bits(u64::MAX, 64);
+            writer.write_bits(1, 1);
+            assert_eq!(writer.bits_since(&inner), 65);
+            writer.rewind(inner);
+            assert_eq!(writer.bits_since(&outer), 3);
+            writer.rewind(outer);
+            writer.write_bits(0, 64);
 
-        let mut tail = BitWriter::default();
-        tail.write_bits(0b0110, 4);
-        tail.write_bits(0x1f, 5);
-        writer.append_writer(tail);
-
-        assert_eq!(writer.bit_len(), 12);
-        assert_eq!(writer.finish(), vec![181, 15]);
+            let mut expected = BitWriter::default();
+            expected.write_bits(42, 64);
+            expected.write_bits(u64::MAX, offset);
+            expected.write_bits(0, 64);
+            assert_eq!(writer.finish(), expected.finish());
+        }
     }
 
     #[test]

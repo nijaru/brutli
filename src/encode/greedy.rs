@@ -380,18 +380,16 @@ impl EncodingBundle {
         length: usize,
         prefix_bits: usize,
     ) {
-        let mut scratch = BitWriter::default();
-        let split_serialized = self
-            .write_split(&mut scratch, input, is_last, length)
-            .is_some();
-        let split_bytes = (prefix_bits + scratch.bit_len()).div_ceil(8);
-        let single_bytes = (prefix_bits + self.single_body_bits(is_last, length)).div_ceil(8);
-
-        if split_serialized && split_bytes < single_bytes {
-            writer.append_writer(scratch);
-        } else {
-            self.write_single(writer, input, is_last, length);
+        let start = writer.checkpoint();
+        if self.write_split(writer, input, is_last, length).is_some() {
+            let split_bytes = (prefix_bits + writer.bits_since(&start)).div_ceil(8);
+            let single_bytes = (prefix_bits + self.single_body_bits(is_last, length)).div_ceil(8);
+            if split_bytes < single_bytes {
+                return;
+            }
         }
+        writer.rewind(start);
+        self.write_single(writer, input, is_last, length);
     }
 }
 
@@ -436,12 +434,6 @@ pub(super) fn try_compress(input: &[u8], config: EncoderConfig) -> Option<Vec<u8
     Some(writer.finish())
 }
 
-/// Compresses an input larger than one metablock as a stream of greedy
-/// metablocks, each at most `MAX_META_BLOCK_SIZE` bytes. The match finder
-/// state (hash index and recent distances) persists across metablocks so
-/// matches reference earlier output; per chunk the smaller of the compressed
-/// and stored forms is emitted, restoring the distance-cache snapshot when a
-/// chunk is stored.
 /// Emits one metablock covering the next chunk of `window` (starting at
 /// `chunk_start`, capped at `MAX_META_BLOCK_SIZE`), appending the chosen form
 /// to `writer` using `finder`'s persistent hash index and distance ring.
@@ -460,40 +452,28 @@ pub(super) fn emit_chunk(
     let snapshot = finder.snapshot_distances();
     let parse = finder.parse_chunk(&window[..chunk_end], chunk_start);
 
-    let compressed = if parse.commands.is_empty() {
-        None
-    } else {
-        build_bundle(
+    let length = chunk_end - chunk_start;
+    if !parse.commands.is_empty()
+        && let Some(bundle) = build_bundle(
             &window[..chunk_end],
             chunk_start,
             config,
             &parse.commands,
             parse.tail_start,
         )
-        .map(|bundle| {
-            let mut scratch = BitWriter::default();
-            bundle.write_best(
-                &mut scratch,
-                &window[..chunk_end],
-                is_last,
-                chunk_end - chunk_start,
-                0,
-            );
-            scratch
-        })
-    };
+    {
+        let start = writer.checkpoint();
+        bundle.write_best(writer, &window[..chunk_end], is_last, length, 0);
+        if writer.bits_since(&start) < stored_chunk_bits(length) {
+            return chunk_end;
+        }
+        writer.rewind(start);
+    }
 
-    match compressed {
-        Some(scratch) if scratch.bit_len() < stored_chunk_bits(chunk_end - chunk_start) => {
-            writer.append_writer(scratch);
-        }
-        _ => {
-            finder.restore_distances(snapshot);
-            write_uncompressed_metablock(writer, &window[chunk_start..chunk_end]);
-            if is_last {
-                write_final_empty_metablock(writer);
-            }
-        }
+    finder.restore_distances(snapshot);
+    write_uncompressed_metablock(writer, &window[chunk_start..chunk_end]);
+    if is_last {
+        write_final_empty_metablock(writer);
     }
     chunk_end
 }

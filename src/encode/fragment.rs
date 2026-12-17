@@ -685,19 +685,18 @@ fn emit_fragment_metablock(
     let distance_code = PrefixEncoding::from_frequencies(&distance_frequencies)
         .expect("seeded distance histogram is nonempty");
 
-    // Serialize the compressed form; keep it only when it beats the stored
-    // form bit-for-bit (replaces upstream's ratio heuristics).
-    let mut compressed = BitWriter::default();
-    write_compressed_metablock_header(&mut compressed, end - start, false);
-    write_simple_compressed_header(&mut compressed, 0, 0);
-    literal_code.write_tree(&mut compressed, LITERAL_ALPHABET_SIZE);
-    command_code.write_tree(&mut compressed, COMMAND_ALPHABET_SIZE);
-    distance_code.write_tree(&mut compressed, distance_alphabet);
+    let block = writer.checkpoint();
+    write_compressed_metablock_header(writer, end - start, false);
+    write_simple_compressed_header(writer, 0, 0);
+    literal_code.write_tree(writer, LITERAL_ALPHABET_SIZE);
+    command_code.write_tree(writer, COMMAND_ALPHABET_SIZE);
+    distance_code.write_tree(writer, distance_alphabet);
 
     // Headers and literals alone can rule out compression. Skip the symbol
     // writes in that case; command and distance bits can only add to the cost.
     let stored_bits = stored_chunk_bits(end - start);
-    if compressed.bit_len() + literal_code.data_bits(&literal_frequencies) >= stored_bits {
+    if writer.bits_since(&block) + literal_code.data_bits(&literal_frequencies) >= stored_bits {
+        writer.rewind(block);
         ring.restore(ring_snapshot);
         write_uncompressed_metablock(writer, &fragment[start..end]);
         return;
@@ -706,26 +705,25 @@ fn emit_fragment_metablock(
     for item in &encoded {
         match &item.command {
             WireCommand::Tail(insert) => {
-                command_code.write_symbol(&mut compressed, insert.symbol);
-                insert.write_extra(&mut compressed);
+                command_code.write_symbol(writer, insert.symbol);
+                insert.write_extra(writer);
             }
             WireCommand::Copy(copy) => {
-                command_code.write_symbol(&mut compressed, copy.symbol);
-                copy.write_extra(&mut compressed);
+                command_code.write_symbol(writer, copy.symbol);
+                copy.write_extra(writer);
             }
         }
         for &byte in &fragment[item.insert_start..item.insert_start + item.insert_len] {
-            literal_code.write_symbol(&mut compressed, u16::from(byte));
+            literal_code.write_symbol(writer, u16::from(byte));
         }
         if let Some(distance) = item.distance {
-            distance_code.write_symbol(&mut compressed, distance.symbol);
-            distance.write_extra(&mut compressed);
+            distance_code.write_symbol(writer, distance.symbol);
+            distance.write_extra(writer);
         }
     }
 
-    if compressed.bit_len() < stored_bits {
-        writer.append_writer(compressed);
-    } else {
+    if writer.bits_since(&block) >= stored_bits {
+        writer.rewind(block);
         ring.restore(ring_snapshot);
         write_uncompressed_metablock(writer, &fragment[start..end]);
     }
