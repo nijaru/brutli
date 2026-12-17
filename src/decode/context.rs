@@ -91,7 +91,7 @@ const fn utf8_second_previous(byte: u8) -> u8 {
         b'0'..=b'9' | b'A'..=b'Z' => 2,
         b'a'..=b'z' => 3,
         0x21..=0x7e => 1,
-        0xd0..=0xff => 2,
+        0xe0..=0xff => 2,
         _ => 0,
     }
 }
@@ -135,7 +135,10 @@ mod tests {
         assert_eq!(mode.id(0x81, 0x80), 1);
         assert_eq!(mode.id(0xc0, b'A'), 2);
         assert_eq!(mode.id(0xc1, b'A'), 3);
-        assert_eq!(mode.id(0x80, 0xd0), 2);
+        // Only three- and four-byte leads contribute two to the context.
+        assert_eq!(mode.id(0xb2, 0xd6), 0);
+        assert_eq!(mode.id(0x80, 0xdf), 0);
+        assert_eq!(mode.id(0x80, 0xe0), 2);
     }
 
     #[test]
