@@ -6,15 +6,15 @@ if [[ "$(uname -s)" != "Linux" ]]; then
   exit 1
 fi
 
-if ! command -v perf >/dev/null 2>&1; then
-  echo "error: perf is not installed or not on PATH" >&2
-  exit 1
-fi
+for tool in perf jq; do
+  if ! command -v "$tool" >/dev/null 2>&1; then
+    echo "error: $tool is not installed or not on PATH" >&2
+    exit 1
+  fi
+done
 
 PERF_RUNS="${PERF_RUNS:-5}"
 SAMPLE_COUNT="${SAMPLE_COUNT:-10}"
-SAMPLE_SIZE="${SAMPLE_SIZE:-1000}"
-RECORD_SAMPLE_SIZE="${RECORD_SAMPLE_SIZE:-20000}"
 PROFILE_CPU="${PROFILE_CPU:-}"
 
 # Hybrid Intel hosts expose the performance-core PMU as cpu_core. Pinning the
@@ -37,20 +37,23 @@ else
 fi
 
 GOOGLE_BROTLI_BUILD="${GOOGLE_BROTLI_BUILD:-}"
-bench_args=(--bench decode)
+bench_args=(--bench decode --no-run --message-format=json-render-diagnostics)
 if [[ -n "${GOOGLE_BROTLI_BUILD}" ]]; then
-  bench_args=(--features current-google-reference "${bench_args[@]}")
-  RUSTFLAGS="${RUSTFLAGS:-} -L native=${GOOGLE_BROTLI_BUILD} -l static=brotlidec -l static=brotlicommon -l m" \
-    cargo bench "${bench_args[@]}" --no-run
+  bench_args+=(--features current-google-reference)
+  export RUSTFLAGS="${RUSTFLAGS:-} -L native=${GOOGLE_BROTLI_BUILD} -l static=brotlidec -l static=brotlicommon -l m"
+  cases=(corpus::alice_q5::decode corpus::binast_q11::decode)
+  SAMPLE_SIZE="${SAMPLE_SIZE:-100}"
+  RECORD_SAMPLE_SIZE="${RECORD_SAMPLE_SIZE:-500}"
 else
-  echo "GOOGLE_BROTLI_BUILD is not set; skipping the Google Brotli comparator"
-  cargo bench "${bench_args[@]}" --no-run
+  echo "GOOGLE_BROTLI_BUILD is not set; profiling synthetic cases only"
+  cases=(binary repetitive text)
+  SAMPLE_SIZE="${SAMPLE_SIZE:-1000}"
+  RECORD_SAMPLE_SIZE="${RECORD_SAMPLE_SIZE:-20000}"
 fi
 
-bench_binary="$({
-  find target/release/deps -maxdepth 1 -type f -executable -name 'decode-*' -print0 \
-    | xargs -0 -r ls -1t
-} | head -n 1)"
+# Use the artifact from this build, not a stale binary with different flags.
+bench_binary="$(cargo bench "${bench_args[@]}" |
+  jq -r 'select(.reason == "compiler-artifact" and .target.name == "decode" and .executable != null) | .executable')"
 
 if [[ -z "${bench_binary}" ]]; then
   echo "error: could not locate the compiled decode benchmark" >&2
@@ -101,7 +104,7 @@ record_case() {
   echo "wrote ${report_file}"
 }
 
-for case_name in binary repetitive text; do
+for case_name in "${cases[@]}"; do
   run_stat "${case_name}::brutli_direct$"
   if [[ -n "${GOOGLE_BROTLI_BUILD}" ]]; then
     run_stat "${case_name}::google_brotli_direct$"
@@ -109,6 +112,6 @@ for case_name in binary repetitive text; do
   run_stat "${case_name}::rust_brotli_direct$"
 done
 
-for case_name in binary repetitive text; do
+for case_name in "${cases[@]}"; do
   record_case "${case_name}"
 done
