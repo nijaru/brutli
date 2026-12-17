@@ -41,7 +41,7 @@ bench_args=(--bench decode --no-run --message-format=json-render-diagnostics)
 if [[ -n "${GOOGLE_BROTLI_BUILD}" ]]; then
   bench_args+=(--features current-google-reference)
   export RUSTFLAGS="${RUSTFLAGS:-} -L native=${GOOGLE_BROTLI_BUILD} -l static=brotlidec -l static=brotlienc -l static=brotlicommon -l m"
-  cases=(corpus::{alice_q5,binast_q11}::{from_rust,from_google})
+  cases=(corpus::{alice_q5,binast_q11,binast_6m_q11,maps_q11}::{from_rust,from_google})
   SAMPLE_SIZE="${SAMPLE_SIZE:-100}"
   RECORD_SAMPLE_SIZE="${RECORD_SAMPLE_SIZE:-500}"
 else

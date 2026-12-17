@@ -10,6 +10,7 @@ on:
       - benches/corpus.rs
       - benches/decode.rs
       - "benches/google/**"
+      - "benches/fixtures/**"
       - benches/encode.rs
       - "src/decode/**"
       - "src/encode/**"

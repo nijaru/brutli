@@ -135,9 +135,15 @@ rust-brotli (`from_rust`) and Google Brotli (`from_google`) at qualities 5
 and 11 with `WBITS=22`. Fixture compression and validation run outside the
 timed loop.
 
+Both file suites include map data, repeated compressed bytes, a 706-byte
+UTF-8 sample and a 256 KiB BinAST slice starting at 6 MiB (`binast_6m`).
+Report these separately when comparing with older runs. The original BinAST
+prefix remains 256 KiB for encoding and 512 KiB for decoding.
+
 On Linux, `bash scripts/profile-decode.sh` uses `perf` and `jq`. Set
 `GOOGLE_BROTLI_BUILD` to the directory containing the static Google libraries
-to profile Alice at q5 and BinAST at q11 instead of synthetic inputs.
+to profile Alice at q5 and both BinAST slices and map data at q11 instead
+of synthetic inputs.
 
 ## License
 

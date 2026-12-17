@@ -365,18 +365,18 @@ decode_benches!(binary, BINARY);
 decode_benches!(literals, LITERALS);
 
 #[cfg(feature = "current-google-reference")]
+mod fixtures;
+
+#[cfg(feature = "current-google-reference")]
 mod corpus {
     use super::*;
 
     macro_rules! corpus_case {
-        ($name:ident, $file:literal, $quality:literal) => {
+        ($name:ident, $source:expr, $quality:literal) => {
             mod $name {
                 use super::*;
                 fn source() -> Vec<u8> {
-                    let mut bytes =
-                        std::fs::read(concat!("google-brotli/tests/testdata/", $file)).unwrap();
-                    bytes.truncate(512 * 1024);
-                    bytes
+                    $source
                 }
 
                 static RUST: LazyLock<Case> =
@@ -392,12 +392,28 @@ mod corpus {
         };
     }
 
-    corpus_case!(alice_q5, "alice29.txt", 5);
-    corpus_case!(alice_q11, "alice29.txt", 11);
-    corpus_case!(lcet_q5, "lcet10.txt", 5);
-    corpus_case!(lcet_q11, "lcet10.txt", 11);
-    corpus_case!(poetry_q5, "plrabn12.txt", 5);
-    corpus_case!(poetry_q11, "plrabn12.txt", 11);
-    corpus_case!(binast_q5, "bb.binast", 5);
-    corpus_case!(binast_q11, "bb.binast", 11);
+    corpus_case!(alice_q5, fixtures::file("alice29.txt"), 5);
+    corpus_case!(alice_q11, fixtures::file("alice29.txt"), 11);
+    corpus_case!(lcet_q5, fixtures::file("lcet10.txt"), 5);
+    corpus_case!(lcet_q11, fixtures::file("lcet10.txt"), 11);
+    corpus_case!(poetry_q5, fixtures::file("plrabn12.txt"), 5);
+    corpus_case!(poetry_q11, fixtures::file("plrabn12.txt"), 11);
+    corpus_case!(binast_q5, fixtures::binast(0, 512 * 1024), 5);
+    corpus_case!(binast_q11, fixtures::binast(0, 512 * 1024), 11);
+    corpus_case!(maps_q5, fixtures::file("mapsdatazrh"), 5);
+    corpus_case!(maps_q11, fixtures::file("mapsdatazrh"), 11);
+    corpus_case!(
+        compressed_repeated_q5,
+        fixtures::file("compressed_repeated"),
+        5
+    );
+    corpus_case!(
+        compressed_repeated_q11,
+        fixtures::file("compressed_repeated"),
+        11
+    );
+    corpus_case!(binast_6m_q5, fixtures::binast(6 << 20, 256 * 1024), 5);
+    corpus_case!(binast_6m_q11, fixtures::binast(6 << 20, 256 * 1024), 11);
+    corpus_case!(utf8_q5, fixtures::file("cp852-utf8"), 5);
+    corpus_case!(utf8_q11, fixtures::file("cp852-utf8"), 11);
 }

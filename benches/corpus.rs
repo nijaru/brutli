@@ -1,34 +1,17 @@
-use std::fs;
+mod fixtures;
 use std::sync::LazyLock;
 
 use divan::counter::BytesCount;
 
-const GOOGLE_TESTDATA: &str = "google-brotli/tests/testdata";
-
-struct Case {
-    source: Vec<u8>,
-}
-
-impl Case {
-    fn from_file(name: &str) -> Self {
-        let source = fs::read(format!("{GOOGLE_TESTDATA}/{name}"))
-            .unwrap_or_else(|error| panic!("failed to read {name}: {error}"));
-        Self { source }
-    }
-
-    fn from_file_prefix(name: &str, bytes: usize) -> Self {
-        let mut source = fs::read(format!("{GOOGLE_TESTDATA}/{name}"))
-            .unwrap_or_else(|error| panic!("failed to read {name}: {error}"));
-        source.truncate(bytes);
-        Self { source }
-    }
-}
-
-static ALICE: LazyLock<Case> = LazyLock::new(|| Case::from_file("alice29.txt"));
-static AS_YOU_LIKE_IT: LazyLock<Case> = LazyLock::new(|| Case::from_file("asyoulik.txt"));
-static LCET10: LazyLock<Case> = LazyLock::new(|| Case::from_file("lcet10.txt"));
-static PARADISE_LOST: LazyLock<Case> = LazyLock::new(|| Case::from_file("plrabn12.txt"));
-static BINAST: LazyLock<Case> = LazyLock::new(|| Case::from_file_prefix("bb.binast", 256 * 1024));
+static ALICE: LazyLock<Vec<u8>> = LazyLock::new(|| fixtures::file("alice29.txt"));
+static AS_YOU_LIKE_IT: LazyLock<Vec<u8>> = LazyLock::new(|| fixtures::file("asyoulik.txt"));
+static LCET10: LazyLock<Vec<u8>> = LazyLock::new(|| fixtures::file("lcet10.txt"));
+static PARADISE_LOST: LazyLock<Vec<u8>> = LazyLock::new(|| fixtures::file("plrabn12.txt"));
+static BINAST: LazyLock<Vec<u8>> = LazyLock::new(|| fixtures::binast(0, 256 * 1024));
+static BINAST_6M: LazyLock<Vec<u8>> = LazyLock::new(|| fixtures::binast(6 << 20, 256 * 1024));
+static MAPS: LazyLock<Vec<u8>> = LazyLock::new(|| fixtures::file("mapsdatazrh"));
+static REPEATED: LazyLock<Vec<u8>> = LazyLock::new(|| fixtures::file("compressed_repeated"));
+static UTF8: LazyLock<Vec<u8>> = LazyLock::new(|| fixtures::file("cp852-utf8"));
 
 fn main() {
     print_ratio("alice29", &ALICE);
@@ -36,6 +19,10 @@ fn main() {
     print_ratio("lcet10", &LCET10);
     print_ratio("plrabn12", &PARADISE_LOST);
     print_ratio("binast-256k", &BINAST);
+    print_ratio("binast-6m", &BINAST_6M);
+    print_ratio("maps", &MAPS);
+    print_ratio("compressed-repeated", &REPEATED);
+    print_ratio("utf8", &UTF8);
     divan::main();
 }
 
@@ -47,8 +34,7 @@ fn validate(source: &[u8], compressed: &[u8], encoder: &str) {
 
 const QUALITIES: [u8; 3] = [5, 10, 11];
 
-fn print_ratio(name: &str, case: &Case) {
-    let source = &case.source;
+fn print_ratio(name: &str, source: &[u8]) {
     for quality in QUALITIES {
         let encoded = brutli::compress_with_quality(source, quality).unwrap();
         validate(source, &encoded, "Brutli");
@@ -77,7 +63,7 @@ macro_rules! corpus_benches {
 
             #[divan::bench(args = QUALITIES)]
             fn brutli(bencher: divan::Bencher<'_, '_>, quality: u8) {
-                let source = $case.source.as_slice();
+                let source = $case.as_slice();
                 bencher.counter(BytesCount::new(source.len())).bench(|| {
                     brutli::compress_with_quality(divan::black_box(source), quality).unwrap()
                 });
@@ -86,7 +72,7 @@ macro_rules! corpus_benches {
             #[cfg(feature = "current-google-reference")]
             #[divan::bench(args = QUALITIES)]
             fn google_brotli(bencher: divan::Bencher<'_, '_>, quality: u8) {
-                let source = $case.source.as_slice();
+                let source = $case.as_slice();
                 bencher
                     .counter(BytesCount::new(source.len()))
                     .bench(|| google::compress(divan::black_box(source), quality.into()));
@@ -100,3 +86,7 @@ corpus_benches!(asyoulik, AS_YOU_LIKE_IT);
 corpus_benches!(lcet10, LCET10);
 corpus_benches!(plrabn12, PARADISE_LOST);
 corpus_benches!(binast_256k, BINAST);
+corpus_benches!(binast_6m, BINAST_6M);
+corpus_benches!(maps, MAPS);
+corpus_benches!(compressed_repeated, REPEATED);
+corpus_benches!(utf8, UTF8);
