@@ -3,10 +3,6 @@ use std::sync::LazyLock;
 
 use divan::counter::BytesCount;
 
-#[cfg(feature = "current-google-reference")]
-const GOOGLE_REFERENCE: &str = "google/brotli@2ff28fb62deeb8c49720acf2c16ecc8f6f7408f1";
-#[cfg(not(feature = "current-google-reference"))]
-const GOOGLE_REFERENCE: &str = "not linked (enable current-google-reference)";
 const GOOGLE_TESTDATA: &str = "google-brotli/tests/testdata";
 
 struct Case {
@@ -42,7 +38,6 @@ static PARADISE_LOST: LazyLock<Case> = LazyLock::new(|| Case::from_file("plrabn1
 static BINAST: LazyLock<Case> = LazyLock::new(|| Case::from_file_prefix("bb.binast", 256 * 1024));
 
 fn main() {
-    println!("google reference: {GOOGLE_REFERENCE}");
     print_ratio("alice29", &ALICE);
     print_ratio("asyoulik", &AS_YOU_LIKE_IT);
     print_ratio("lcet10", &LCET10);
@@ -110,7 +105,7 @@ fn google_brotli_compress(source: &[u8]) -> Vec<u8> {
             compressed.as_mut_ptr(),
         )
     };
-    assert_ne!(result, 0, "pinned Google Brotli encoder failed");
+    assert_ne!(result, 0, "linked Google Brotli encoder failed");
     compressed.truncate(compressed_size);
     compressed
 }

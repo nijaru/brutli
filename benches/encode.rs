@@ -4,11 +4,6 @@ use std::sync::LazyLock;
 
 use divan::counter::BytesCount;
 
-#[cfg(feature = "current-google-reference")]
-const GOOGLE_REFERENCE: &str = "google/brotli@2ff28fb62deeb8c49720acf2c16ecc8f6f7408f1";
-#[cfg(not(feature = "current-google-reference"))]
-const GOOGLE_REFERENCE: &str = "not linked (enable current-google-reference)";
-
 struct Case {
     source: Vec<u8>,
 }
@@ -56,7 +51,6 @@ static BINARY: LazyLock<Case> = LazyLock::new(|| {
 });
 
 fn main() {
-    println!("google reference: {GOOGLE_REFERENCE}");
     print_ratio("text", &TEXT);
     print_ratio("repetitive", &REPETITIVE);
     print_ratio("html", &HTML);
@@ -216,7 +210,7 @@ mod current_google {
         let result = unsafe {
             // SAFETY: The input pointer is valid for `source.len()` bytes. The output
             // pointer is valid for `capacity` bytes and `compressed_size` supplies
-            // that capacity to the pinned Google Brotli encoder.
+            // that capacity to the linked Google Brotli encoder.
             BrotliEncoderCompress(
                 quality,
                 22,
@@ -227,7 +221,7 @@ mod current_google {
                 compressed.as_mut_ptr(),
             )
         };
-        assert_ne!(result, 0, "pinned Google Brotli encoder failed");
+        assert_ne!(result, 0, "linked Google Brotli encoder failed");
         compressed.truncate(compressed_size);
         compressed
     }

@@ -6,6 +6,7 @@ on:
     paths:
       - .github/workflows/benchmark.yml
       - Cargo.toml
+      - scripts/benchmark-versions.sh
       - benches/corpus.rs
       - benches/decode.rs
       - benches/encode.rs
@@ -19,18 +20,39 @@ permissions:
   contents: read
 
 jobs:
+  reference:
+    runs-on: ubuntu-latest
+    outputs:
+      sha: ${{ steps.google.outputs.sha }}
+      tag: ${{ steps.google.outputs.tag }}
+    steps:
+      - name: Resolve latest stable Google Brotli release
+        id: google
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag=$(gh api repos/google/brotli/releases/latest --jq .tag_name)
+          sha=$(gh api "repos/google/brotli/commits/$tag" --jq .sha)
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
   decode:
+    needs: reference
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
-      - name: Check out pinned Google Brotli
+      - name: Check out Google Brotli
         uses: actions/checkout@v6
         with:
           repository: google/brotli
-          ref: 2ff28fb62deeb8c49720acf2c16ecc8f6f7408f1
+          ref: ${{ needs.reference.outputs.sha }}
           path: google-brotli
       - uses: dtolnay/rust-toolchain@stable
-      - name: Build pinned Google Brotli
+      - name: Record reference versions
+        env:
+          GOOGLE_TAG: ${{ needs.reference.outputs.tag }}
+        run: bash scripts/benchmark-versions.sh
+      - name: Build Google Brotli
         run: |
           cmake -S google-brotli -B google-brotli/build \
             -DBUILD_SHARED_LIBS=OFF \
@@ -48,6 +70,7 @@ jobs:
         run: cargo bench --features current-google-reference --bench decode -- --sample-count 20 --sample-size 1
 
   encode:
+    needs: reference
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
@@ -56,16 +79,23 @@ jobs:
         with:
           ref: ${{ env.ENCODER_BASELINE_REF }}
           path: encoder-baseline
-      - name: Check out pinned Google Brotli
+      - name: Check out Google Brotli
         uses: actions/checkout@v6
         with:
           repository: google/brotli
-          ref: 2ff28fb62deeb8c49720acf2c16ecc8f6f7408f1
+          ref: ${{ needs.reference.outputs.sha }}
           path: google-brotli
       - name: Link Google corpus into encoder baseline
-        run: ln -s ../google-brotli encoder-baseline/google-brotli
+        run: |
+          ln -s ../google-brotli encoder-baseline/google-brotli
+          # The historical harness prints a hard-coded revision even when linked to another build.
+          sed -i '/println!("google reference: {GOOGLE_REFERENCE}");/d' encoder-baseline/benches/{encode,corpus}.rs
       - uses: dtolnay/rust-toolchain@stable
-      - name: Build pinned Google Brotli
+      - name: Record reference versions
+        env:
+          GOOGLE_TAG: ${{ needs.reference.outputs.tag }}
+        run: bash scripts/benchmark-versions.sh
+      - name: Build Google Brotli
         run: |
           cmake -S google-brotli -B google-brotli/build \
             -DBUILD_SHARED_LIBS=OFF \

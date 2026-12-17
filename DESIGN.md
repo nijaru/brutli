@@ -10,7 +10,7 @@ baselines, not architectures to reproduce. RFC 9841 is out of scope for now.
 Compare complete operations on the same machine, with the same build settings
 and inputs. Repeat measurements and report variation. Keep the reference
 revisions, corpus, window, quality and buffer sizes with the results. Use the
-[benchmark workflow](.github/workflows/benchmark.yml) for the pinned C build.
+[benchmark workflow](.github/workflows/benchmark.yml) for the latest stable Google Brotli build and the exact revisions used in each run.
 
 - **Encode:** report compressed bytes alongside throughput. Quality numbers
   select implementation-specific strategies. Compare several settings before

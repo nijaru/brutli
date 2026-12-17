@@ -117,8 +117,9 @@ cargo bench --bench encode
 The encode benchmark reports compressed sizes and throughput at qualities 1
 and 5. The optional `corpus` benchmark uses files from a Google Brotli checkout
 at `google-brotli/`. The [benchmark workflow](.github/workflows/benchmark.yml)
-shows how to build and link the pinned C reference for
-`current-google-reference`. On Linux,
+resolves the latest stable Google Brotli release once per run, then builds and
+links that commit with `current-google-reference`. The logs identify the Google
+and Rust reference versions and source revisions. On Linux,
 `scripts/profile-decode.sh` profiles the decoder, with an optional Google
 comparator via `GOOGLE_BROTLI_BUILD`.
 
