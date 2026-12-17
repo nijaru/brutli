@@ -1,4 +1,5 @@
 mod fixtures;
+use std::io::Read;
 use std::sync::LazyLock;
 
 use divan::counter::BytesCount;
@@ -26,6 +27,13 @@ fn main() {
     divan::main();
 }
 
+fn rust_brotli_compress(source: &[u8], quality: u8) -> Vec<u8> {
+    let mut reader = brotli::CompressorReader::new(source, 4096, quality.into(), 22);
+    let mut output = Vec::new();
+    reader.read_to_end(&mut output).unwrap();
+    output
+}
+
 fn validate(source: &[u8], compressed: &[u8], encoder: &str) {
     let decoded = brutli::decompress(compressed, source.len())
         .unwrap_or_else(|error| panic!("{encoder} corpus fixture did not decode: {error}"));
@@ -49,6 +57,9 @@ fn print_ratio(name: &str, source: &[u8]) {
             validate(source, &google, "Google Brotli");
             print!(" google={}", google.len());
         }
+        let rust_brotli = rust_brotli_compress(source, quality);
+        validate(source, &rust_brotli, "rust-brotli");
+        print!(" rust_brotli={}", rust_brotli.len());
         println!();
     }
 }
@@ -76,6 +87,14 @@ macro_rules! corpus_benches {
                 bencher
                     .counter(BytesCount::new(source.len()))
                     .bench(|| google::compress(divan::black_box(source), quality.into()));
+            }
+
+            #[divan::bench(args = QUALITIES)]
+            fn rust_brotli(bencher: divan::Bencher<'_, '_>, quality: u8) {
+                let source = $case.as_slice();
+                bencher
+                    .counter(BytesCount::new(source.len()))
+                    .bench(|| rust_brotli_compress(divan::black_box(source), quality));
             }
         }
     };

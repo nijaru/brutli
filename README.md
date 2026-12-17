@@ -125,7 +125,7 @@ C libraries with `current-google-reference`.
 | Benchmark | What it measures |
 | --- | --- |
 | `encode` | Compressed size and throughput at qualities 1 and 5 |
-| `corpus` | File compression at qualities 5, 10 and 11 |
+| `corpus` | File compression vs Google C and rust-brotli at qualities 5, 10 and 11 |
 | `decode` | Direct buffers, 8 KiB output chunks and I/O adapters |
 
 The `corpus` benchmark and the real-file cases in `decode` need a Google
