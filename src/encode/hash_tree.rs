@@ -215,21 +215,20 @@ impl HashTree {
 
         // Short matches: scan backwards for 2..=3-byte matches close to the
         // current position (upstream's best_len <= 2 loop).
-        let stop = position.saturating_sub(short_match_max_backward);
-        let mut scan = position;
-        while scan > stop && best_len <= 2 {
-            scan -= 1;
-            let backward = position - scan;
-            if backward > max_backward {
-                break;
-            }
-            if input[position] != input[scan] || input[position + 1] != input[scan + 1] {
+        let stop = position.saturating_sub(short_match_max_backward.min(max_backward));
+        let pair = &input[position..position + 2];
+        for scan in (stop..position).rev() {
+            if &input[scan..scan + 2] != pair {
                 continue;
             }
+            let backward = position - scan;
             let len = match_length(input, scan, position, max_length);
             if len > best_len {
                 best_len = len;
                 matches.push(TreeMatch::lz77(backward, len));
+                if len > 2 {
+                    break;
+                }
             }
         }
 

@@ -228,7 +228,7 @@ pub(super) fn parse(
     };
     let (width, short_scan) = match pass {
         Pass::Initial => (2, 16),
-        Pass::Refine => (6, 64),
+        Pass::Refine => (4, 64),
     };
     let mut frontier = Vec::with_capacity(width + 1);
 
@@ -264,8 +264,22 @@ pub(super) fn parse(
                 cache.restore(search.nodes[from].recent.map(|d| d as usize));
                 // Short codes can make a closer, shorter match cheaper than
                 // any of the length records returned by the binary tree.
-                for distance in cache.values().into_iter().take(width.min(4)) {
-                    if distance > backward || input[absolute - distance] != input[absolute] {
+                // Spend the wider pass's extra probes on the cheapest path:
+                // RFC short codes 4..15 adjust either of the last two distances.
+                let recent = cache.values();
+                let offsets = recent[..2].iter().flat_map(|&base| {
+                    [-1, 1, -2, 2, -3, 3].map(|delta| base.wrapping_add_signed(delta))
+                });
+                let probes = match pass {
+                    Pass::Initial => 2,
+                    Pass::Refine if from == frontier[0] => 16,
+                    Pass::Refine => 4,
+                };
+                for distance in recent.into_iter().chain(offsets).take(probes) {
+                    if distance == 0
+                        || distance > backward
+                        || input[absolute - distance] != input[absolute]
+                    {
                         continue;
                     }
                     let len = match_length(input, absolute - distance, absolute, limit.min(128));
@@ -322,6 +336,23 @@ pub(super) fn parse(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn refinement_finds_short_offsets_beyond_the_scan_range() {
+        let config = EncoderConfig::new(10, 11, crate::EncoderMode::Generic).unwrap();
+        let costs = Costs::new(&[1; 256], &[1; 704], &[1; 64]);
+        // Too short for the four-byte tree, too far for the 64-byte scan.
+        let mut input = vec![0; 100];
+        input[..3].copy_from_slice(b"abc");
+        input.extend_from_slice(b"abc");
+        for (initial, code) in [([97, 1, 2, 3], 9), ([1, 103, 2, 3], 14)] {
+            let (parse, ring) = parse(&input, 100, config, initial, &costs, Pass::Refine);
+            assert_eq!(parse.commands.len(), 1);
+            assert_eq!(parse.commands[0].distance_code, code);
+            assert_eq!(parse.tail_start, input.len());
+            assert_eq!(ring, [100, initial[0], initial[1], initial[2]]);
+        }
+    }
 
     #[test]
     fn pending_literals_and_recent_distances_cross_search_horizons() {
