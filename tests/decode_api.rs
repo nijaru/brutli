@@ -38,6 +38,40 @@ fn incremental_api_resumes_across_small_output_buffers() {
 }
 
 #[test]
+fn lookahead_preserves_the_next_stream_across_input_and_output_splits() {
+    let joined = [COMPRESSED, COMPRESSED].concat();
+    for split in 0..=COMPRESSED.len() {
+        for chunk in [1, 3, 8, 120] {
+            let mut decoder = Decoder::new();
+            let mut offset = 0;
+            let mut end = split;
+            let mut output = Vec::new();
+            let mut buf = [0; 120];
+            loop {
+                let step = decoder
+                    .process(&joined[offset..end], &mut buf[..chunk])
+                    .unwrap();
+                offset += step.consumed;
+                assert!(offset <= COMPRESSED.len());
+                output.extend_from_slice(&buf[..step.produced]);
+                match step.status {
+                    DecodeStatus::NeedInput => {
+                        assert_eq!(offset, end);
+                        assert!(end < joined.len());
+                        end = joined.len();
+                    }
+                    DecodeStatus::NeedOutput => assert_eq!(step.produced, chunk),
+                    DecodeStatus::Done => break,
+                }
+                assert!(output.len() <= 120);
+            }
+            assert_eq!(output, expected());
+            assert_eq!(&joined[offset..], COMPRESSED);
+        }
+    }
+}
+
+#[test]
 fn one_shot_decode_is_strict_and_bounded() {
     assert_eq!(
         decompress(COMPRESSED, expected().len()).unwrap(),

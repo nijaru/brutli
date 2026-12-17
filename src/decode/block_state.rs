@@ -21,6 +21,7 @@ impl BlockState {
         }
     }
 
+    #[inline]
     pub(super) fn current(
         &mut self,
         partition: &BlockPartition,
@@ -36,6 +37,16 @@ impl BlockState {
             return Some(self.current_type);
         }
 
+        self.switch(partition, reader, input, cursor)
+    }
+
+    fn switch(
+        &mut self,
+        partition: &BlockPartition,
+        reader: &mut BitReader,
+        input: &[u8],
+        cursor: &mut usize,
+    ) -> Option<u16> {
         if !self.switch_pending {
             let type_code = partition
                 .type_code

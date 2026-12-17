@@ -128,27 +128,45 @@ impl PrefixCode {
     }
 
     #[inline]
+    fn lookup(&self, key: usize) -> (u16, u8) {
+        match self {
+            Self::Single(symbol) => (*symbol, 0),
+            Self::Table { mask, entries } => {
+                let mut entry = entries[key & mask];
+                if entry.bits == 0 {
+                    entry = entries
+                        [usize::from(entry.value) + ((key >> ROOT_BITS) & usize::from(entry.mask))];
+                }
+                (entry.value, entry.bits)
+            }
+        }
+    }
+
+    #[inline]
+    pub(super) fn decode_body(
+        &self,
+        reader: &mut BitReader,
+        input: &[u8],
+        cursor: &mut usize,
+    ) -> Option<u16> {
+        reader.read_body_symbol(input, cursor, |key| self.lookup(key))
+    }
+
+    #[inline]
     pub(super) fn decode(
         &self,
         reader: &mut BitReader,
         input: &[u8],
         cursor: &mut usize,
     ) -> Option<u16> {
-        match self {
-            Self::Single(symbol) => Some(*symbol),
-            Self::Table { mask, entries } => {
-                let key = usize::from(reader.peek16(&input[*cursor..]));
-                let mut entry = entries[key & mask];
-                if entry.bits == 0 {
-                    entry = entries
-                        [usize::from(entry.value) + ((key >> ROOT_BITS) & usize::from(entry.mask))];
-                }
-                // Prefix freedom makes zero-padded lookahead valid whenever
-                // the selected leaf's entire code is present.
-                reader.read_bits(input, cursor, u32::from(entry.bits))?;
-                Some(entry.value)
-            }
+        if let Self::Single(symbol) = self {
+            return Some(*symbol);
         }
+        // Prefix freedom makes zero-padded lookahead valid whenever
+        // the selected leaf's entire code is present.
+        let (symbol, bits) = self.lookup(usize::from(reader.peek16(&input[*cursor..])));
+        reader.read_bits(input, cursor, u32::from(bits))?;
+        Some(symbol)
     }
 }
 
