@@ -270,7 +270,17 @@ struct LutWord {
 
 #[derive(Debug)]
 struct DictionaryLut {
-    buckets: Vec<Vec<LutWord>>,
+    offsets: Box<[u32]>,
+    entries: Box<[LutWord]>,
+}
+
+impl DictionaryLut {
+    #[inline]
+    fn bucket(&self, hash: usize) -> &[LutWord] {
+        let start = self.offsets[hash] as usize;
+        let end = self.offsets[hash + 1] as usize;
+        &self.entries[start..end]
+    }
 }
 
 static DICTIONARY_LUT: OnceLock<DictionaryLut> = OnceLock::new();
@@ -307,21 +317,28 @@ fn effective_word(entry: LutWord) -> Vec<u8> {
 /// `DoBrotliEncoderInitStaticDictionaryLut`). Bucket order is irrelevant to
 /// the search — every candidate competes for the cheapest code per length —
 /// but the dedup rules and the total entry count match upstream exactly.
-fn build_lut() -> DictionaryLut {
-    let mut buckets: Vec<Vec<LutWord>> = vec![Vec::new(); LUT_BUCKETS];
-    let mut total = 0_usize;
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LutCandidateKind {
+    Identity,
+    UppercaseFirst,
+    UppercaseAll,
+}
 
+fn for_each_lut_candidate(mut visit: impl FnMut(&[u8], LutWord, LutCandidateKind)) {
     for length in MIN_WORD_LENGTH..=MAX_WORD_LENGTH {
         let count = 1_usize << dictionary::size_bits(length);
 
         for index in 0..count {
             let word = dictionary::word(length, index).expect("dictionary word exists");
-            buckets[hash15(word)].push(LutWord {
-                length: length as u8,
-                transform: TRANSFORM_IDENTITY,
-                index: index as u16,
-            });
-            total += 1;
+            visit(
+                word,
+                LutWord {
+                    length: length as u8,
+                    transform: TRANSFORM_IDENTITY,
+                    index: index as u16,
+                },
+                LutCandidateKind::Identity,
+            );
         }
 
         // Uppercase-first: lowercase-starting words whose capitalized form
@@ -333,21 +350,15 @@ fn build_lut() -> DictionaryLut {
             }
             let mut transformed = word.to_vec();
             transformed[0] -= 32;
-            let key = hash15(&transformed);
-            let already = buckets[key].iter().any(|&entry| {
-                usize::from(entry.length) == length
-                    && dictionary::word(length, usize::from(entry.index))
-                        == Some(transformed.as_slice())
-            });
-            if already {
-                continue;
-            }
-            buckets[key].push(LutWord {
-                length: length as u8,
-                transform: TRANSFORM_UPPERCASE_FIRST,
-                index: index as u16,
-            });
-            total += 1;
+            visit(
+                &transformed,
+                LutWord {
+                    length: length as u8,
+                    transform: TRANSFORM_UPPERCASE_FIRST,
+                    index: index as u16,
+                },
+                LutCandidateKind::UppercaseFirst,
+            );
         }
 
         // Uppercase-all: ASCII words containing a lowercase byte past the
@@ -370,26 +381,86 @@ fn build_lut() -> DictionaryLut {
                     }
                 })
                 .collect();
-            let key = hash15(&transformed);
-            let already = buckets[key]
-                .iter()
-                .any(|&entry| usize::from(entry.length) == length && effective_word(entry) == transformed);
-            if already {
-                continue;
-            }
-            buckets[key].push(LutWord {
-                length: length as u8,
-                transform: TRANSFORM_UPPERCASE_ALL,
-                index: index as u16,
-            });
-            total += 1;
+            visit(
+                &transformed,
+                LutWord {
+                    length: length as u8,
+                    transform: TRANSFORM_UPPERCASE_ALL,
+                    index: index as u16,
+                },
+                LutCandidateKind::UppercaseAll,
+            );
         }
     }
-
-    assert_eq!(total, LUT_ENTRY_COUNT, "reference LUT entry count changed");
-    DictionaryLut { buckets }
 }
 
+fn build_lut() -> DictionaryLut {
+    let mut candidate_counts = vec![0_u32; LUT_BUCKETS];
+    for_each_lut_candidate(|word, _, _| {
+        candidate_counts[hash15(word)] += 1;
+    });
+
+    let mut offsets = vec![0_u32; LUT_BUCKETS + 1];
+    let mut total = 0_u32;
+    for (offset, &count) in offsets[..LUT_BUCKETS].iter_mut().zip(&candidate_counts) {
+        *offset = total;
+        total += count;
+    }
+    offsets[LUT_BUCKETS] = total;
+
+    let empty = LutWord {
+        length: 0,
+        transform: 0,
+        index: 0,
+    };
+    let mut entries = vec![empty; total as usize];
+    let mut filled = vec![0_u32; LUT_BUCKETS];
+    for_each_lut_candidate(|word, candidate, kind| {
+        let bucket = hash15(word);
+        let start = offsets[bucket] as usize;
+        let used = filled[bucket] as usize;
+        if kind != LutCandidateKind::Identity {
+            let existing = &entries[start..start + used];
+            let duplicate = match kind {
+                LutCandidateKind::UppercaseFirst => existing.iter().any(|&entry| {
+                    usize::from(entry.length) == usize::from(candidate.length)
+                        && dictionary::word(
+                            usize::from(entry.length),
+                            usize::from(entry.index),
+                        ) == Some(word)
+                }),
+                LutCandidateKind::UppercaseAll => existing.iter().any(|&entry| {
+                    usize::from(entry.length) == usize::from(candidate.length)
+                        && effective_word(entry) == word
+                }),
+                LutCandidateKind::Identity => false,
+            };
+            if duplicate {
+                return;
+            }
+        }
+        entries[start + used] = candidate;
+        filled[bucket] += 1;
+    });
+
+    let mut write = 0_u32;
+    for bucket in 0..LUT_BUCKETS {
+        let start = offsets[bucket];
+        let count = filled[bucket];
+        if write != start && count != 0 {
+            entries.copy_within(start as usize..(start + count) as usize, write as usize);
+        }
+        offsets[bucket] = write;
+        write += count;
+    }
+    offsets[LUT_BUCKETS] = write;
+    entries.truncate(write as usize);
+    assert_eq!(entries.len(), LUT_ENTRY_COUNT, "reference LUT entry count changed");
+    DictionaryLut {
+        offsets: offsets.into_boxed_slice(),
+        entries: entries.into_boxed_slice(),
+    }
+}
 fn hash15(word: &[u8]) -> usize {
     let value = u32::from_le_bytes(
         word[..4]
@@ -645,7 +716,7 @@ impl DictionarySearch {
 
         // Core scan: identity and uppercase forms of words matching at the
         // head of `data` (upstream's Hash15 bucket walk).
-        for &entry in &table.buckets[hash15(&data[..4])] {
+        for &entry in table.bucket(hash15(&data[..4])) {
             let length = usize::from(entry.length);
             let index = usize::from(entry.index);
             let count = 1_usize << dictionary::size_bits(length);
@@ -726,7 +797,7 @@ impl DictionarySearch {
         // Prefix " " and "." transforms: the word matches at data[1].
         if data.len() >= 5 && (data[0] == b' ' || data[0] == b'.') {
             let is_space = data[0] == b' ';
-            for &entry in &table.buckets[hash15(&data[1..5])] {
+            for &entry in table.bucket(hash15(&data[1..5])) {
                 let length = usize::from(entry.length);
                 let index = usize::from(entry.index);
                 let count = 1_usize << dictionary::size_bits(length);
@@ -794,7 +865,7 @@ impl DictionarySearch {
             && ((data[1] == b' ' && matches!(data[0], b'e' | b's' | b','))
                 || (data[0] == 0xc2 && data[1] == 0xa0))
         {
-            for &entry in &table.buckets[hash15(&data[2..6])] {
+            for &entry in table.bucket(hash15(&data[2..6])) {
                 if entry.transform != TRANSFORM_IDENTITY {
                     continue;
                 }
@@ -832,7 +903,7 @@ impl DictionarySearch {
                     && data[4] == b'/'))
         {
             let is_the = data[0] == b' ';
-            for &entry in &table.buckets[hash15(&data[5..9])] {
+            for &entry in table.bucket(hash15(&data[5..9])) {
                 if entry.transform != TRANSFORM_IDENTITY {
                     continue;
                 }
@@ -891,8 +962,7 @@ mod tests {
     fn lut_entry_count_matches_reference() {
         let table = DICTIONARY_LUT.get_or_init(build_lut);
         assert_eq!(LUT_ENTRY_COUNT, 31704);
-        let total: usize = table.buckets.iter().map(Vec::len).sum();
-        assert_eq!(total, LUT_ENTRY_COUNT);
+        assert_eq!(table.entries.len(), LUT_ENTRY_COUNT);
     }
 
     #[test]
