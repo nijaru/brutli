@@ -17,7 +17,13 @@ impl LiteralContextMode {
         }
     }
 
+    #[inline]
     pub(crate) fn id(self, previous: u8, second_previous: u8) -> u8 {
+        let table = &CONTEXTS[self as usize];
+        table.previous[usize::from(previous)] | table.second[usize::from(second_previous)]
+    }
+
+    const fn classify(self, previous: u8, second_previous: u8) -> u8 {
         match self {
             Self::Lsb6 => previous & 0x3f,
             Self::Msb6 => previous >> 2,
@@ -27,7 +33,37 @@ impl LiteralContextMode {
     }
 }
 
-fn utf8_previous(byte: u8) -> u8 {
+// Each mode combines disjoint bit fields from the last two bytes.
+// Generate the lookup tables from the RFC classifications below.
+struct ContextTable {
+    previous: [u8; 256],
+    second: [u8; 256],
+}
+
+impl ContextTable {
+    const fn new(mode: LiteralContextMode) -> Self {
+        let mut table = Self {
+            previous: [0; 256],
+            second: [0; 256],
+        };
+        let mut i = 0;
+        while i < 256 {
+            table.previous[i] = mode.classify(i as u8, 0);
+            table.second[i] = mode.classify(0, i as u8);
+            i += 1;
+        }
+        table
+    }
+}
+
+static CONTEXTS: [ContextTable; 4] = [
+    ContextTable::new(LiteralContextMode::Lsb6),
+    ContextTable::new(LiteralContextMode::Msb6),
+    ContextTable::new(LiteralContextMode::Utf8),
+    ContextTable::new(LiteralContextMode::Signed),
+];
+
+const fn utf8_previous(byte: u8) -> u8 {
     match byte {
         0x09 | 0x0a | 0x0d => 4,
         b' ' => 8,
@@ -50,7 +86,7 @@ fn utf8_previous(byte: u8) -> u8 {
     }
 }
 
-fn utf8_second_previous(byte: u8) -> u8 {
+const fn utf8_second_previous(byte: u8) -> u8 {
     match byte {
         b'0'..=b'9' | b'A'..=b'Z' => 2,
         b'a'..=b'z' => 3,
@@ -60,7 +96,7 @@ fn utf8_second_previous(byte: u8) -> u8 {
     }
 }
 
-fn signed_bucket(byte: u8) -> u8 {
+const fn signed_bucket(byte: u8) -> u8 {
     match byte {
         0 => 0,
         1..=15 => 1,
@@ -111,12 +147,14 @@ mod tests {
     }
 
     #[test]
-    fn all_context_ids_fit_six_bits() {
+    fn all_context_ids_match_the_six_bit_classification() {
         for mode_bits in 0..=3 {
             let mode = LiteralContextMode::from_bits(mode_bits);
             for previous in 0..=u8::MAX {
                 for second_previous in 0..=u8::MAX {
-                    assert!(mode.id(previous, second_previous) < 64);
+                    let id = mode.id(previous, second_previous);
+                    assert_eq!(id, mode.classify(previous, second_previous));
+                    assert!(id < 64);
                 }
             }
         }
