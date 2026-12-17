@@ -129,6 +129,20 @@ pub(crate) fn encoder_config(options: EncoderOptions) -> Result<EncoderConfig, E
     EncoderConfig::new(options.window_bits, options.quality, options.mode)
 }
 
+/// Count matching bytes in two possibly overlapping search ranges.
+#[inline(always)]
+fn match_length(input: &[u8], a: usize, b: usize, limit: usize) -> usize {
+    let (left, tail) = input[a..a + limit].as_chunks::<8>();
+    let (right, other) = input[b..b + limit].as_chunks::<8>();
+    for (i, (&x, &y)) in left.iter().zip(right).enumerate() {
+        let difference = u64::from_le_bytes(x) ^ u64::from_le_bytes(y);
+        if difference != 0 {
+            return i * 8 + difference.trailing_zeros() as usize / 8;
+        }
+    }
+    left.len() * 8 + tail.iter().zip(other).take_while(|(x, y)| x == y).count()
+}
+
 pub(super) fn compress_with_config(input: &[u8], config: EncoderConfig) -> Vec<u8> {
     if input.is_empty() {
         return compress_stored(input, config);

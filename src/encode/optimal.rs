@@ -7,8 +7,9 @@
 use super::EncoderConfig;
 use super::command::{ExplicitCommand, InsertCommand};
 use super::distance::{DistanceCode, RecentDistances};
-use super::hash_tree::{HashTree, STORE_LOOKAHEAD, TreeMatch, match_length};
+use super::hash_tree::{HashTree, STORE_LOOKAHEAD, TreeMatch};
 use super::match_finder::{MatchCommand, Parse};
+use super::match_length;
 
 // Bound the predecessor graph independently of WBITS and the metablock size.
 const HORIZON: usize = 1 << 18;

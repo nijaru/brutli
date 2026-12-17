@@ -3,6 +3,7 @@
 //! its root. Child links wrap at the window size. Rebuild from the retained
 //! window at each metablock so compaction never invalidates live positions.
 
+use super::match_length;
 use super::static_dictionary::DictionarySearch;
 
 /// Upstream H10 parameters: BUCKET_BITS 17, MAX_TREE_SEARCH_DEPTH 64,
@@ -316,28 +317,6 @@ impl HashTree {
             }
         }
     }
-}
-
-/// Matching bytes at two positions, capped at `limit`, 8-byte steps with a
-/// byte tail (upstream `FindMatchLengthWithLimit`; `match_finder` keeps a
-/// private copy for the q5 path).
-pub(super) fn match_length(input: &[u8], a: usize, b: usize, limit: usize) -> usize {
-    let mut length = 0_usize;
-    while length + 8 <= limit && a + length + 8 <= input.len() && b + length + 8 <= input.len() {
-        let difference = u64::from_le_bytes(input[a + length..a + length + 8].try_into().unwrap())
-            ^ u64::from_le_bytes(input[b + length..b + length + 8].try_into().unwrap());
-        if difference != 0 {
-            return length + (difference.trailing_zeros() >> 3) as usize;
-        }
-        length += 8;
-    }
-    while length < limit && a + length < input.len() && b + length < input.len() {
-        if input[a + length] != input[b + length] {
-            return length;
-        }
-        length += 1;
-    }
-    length
 }
 
 #[cfg(test)]

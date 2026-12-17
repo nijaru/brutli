@@ -41,6 +41,7 @@ use super::bit_writer::BitWriter;
 use super::command::{ExplicitCommand, InsertCommand};
 use super::distance::{DistanceCode, RecentDistances, alphabet_size};
 use super::greedy::{seed_empty_histogram, stored_chunk_bits};
+use super::match_length;
 use super::prefix_code::{PrefixEncoding, code_lengths};
 use super::{
     COMMAND_ALPHABET_SIZE, EncoderConfig, LITERAL_ALPHABET_SIZE, write_compressed_metablock_header,
@@ -507,25 +508,6 @@ fn is_match_at(input: &[u8], position: usize, candidate: usize, min_match: usize
     } else {
         input[position..position + min_match] == input[candidate..candidate + min_match]
     }
-}
-
-/// Matching bytes starting at two positions, capped at `limit` (upstream
-/// `FindMatchLengthWithLimit`): 8-byte steps while a full word fits inside
-/// the limit, then a byte tail. Never returns more than `limit`.
-fn match_length(input: &[u8], a: usize, b: usize, limit: usize) -> usize {
-    let mut length = 0_usize;
-    while length + 8 <= limit {
-        let difference = u64::from_le_bytes(input[a + length..a + length + 8].try_into().unwrap())
-            ^ u64::from_le_bytes(input[b + length..b + length + 8].try_into().unwrap());
-        if difference != 0 {
-            return length + (difference.trailing_zeros() >> 3) as usize;
-        }
-        length += 8;
-    }
-    while length < limit && input[a + length] == input[b + length] {
-        length += 1;
-    }
-    length
 }
 
 /// Stores hashes for a few positions inside the copy that just ended at

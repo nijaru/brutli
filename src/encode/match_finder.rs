@@ -1,6 +1,7 @@
 use std::mem::MaybeUninit;
 
 use super::distance::RecentDistances;
+use super::match_length;
 use super::static_dictionary::DictionarySearch;
 
 const HASH_MULTIPLIER: u32 = 0x1e35_a7bd;
@@ -17,7 +18,6 @@ const SCORE_BASE: usize = DISTANCE_BIT_PENALTY * usize::BITS as usize;
 const MIN_SCORE: usize = SCORE_BASE + 100;
 const LAZY_SCORE_DELTA: usize = 175;
 const RANDOM_HEURISTICS_WINDOW: usize = 64;
-const MATCH_WORD_BYTES: usize = 8;
 /// Hash-bucket sentinel for positions that fell out of the window after
 /// compaction; such entries are skipped during bucket scans.
 const NO_POSITION: u32 = u32::MAX;
@@ -462,18 +462,6 @@ fn read_u32(input: &[u8], position: usize) -> u32 {
     unsafe { std::ptr::read_unaligned(input.as_ptr().add(position).cast::<u32>()).to_le() }
 }
 
-#[inline(always)]
-fn read_u64(input: &[u8], position: usize) -> u64 {
-    debug_assert!(
-        position
-            .checked_add(MATCH_WORD_BYTES)
-            .is_some_and(|end| end <= input.len())
-    );
-    // SAFETY: `match_length` only reaches this helper when a full eight-byte
-    // word remains inside both compared ranges; unaligned reads are permitted.
-    unsafe { std::ptr::read_unaligned(input.as_ptr().add(position).cast::<u64>()).to_le() }
-}
-
 pub(super) fn backward_reference_score(copy_length: usize, distance: usize) -> usize {
     SCORE_BASE + LITERAL_BYTE_SCORE * copy_length
         - DISTANCE_BIT_PENALTY * log2_floor_nonzero(distance)
@@ -490,21 +478,6 @@ fn last_distance_penalty(short_code: usize) -> usize {
 fn log2_floor_nonzero(value: usize) -> usize {
     debug_assert!(value != 0);
     usize::BITS as usize - 1 - value.leading_zeros() as usize
-}
-
-fn match_length(input: &[u8], previous: usize, current: usize, limit: usize) -> usize {
-    let mut length = 0_usize;
-    while length + MATCH_WORD_BYTES <= limit {
-        let difference = read_u64(input, previous + length) ^ read_u64(input, current + length);
-        if difference != 0 {
-            return length + ((difference.trailing_zeros() as usize) >> 3);
-        }
-        length += MATCH_WORD_BYTES;
-    }
-    while length < limit && input[previous + length] == input[current + length] {
-        length += 1;
-    }
-    length
 }
 
 #[cfg(test)]
