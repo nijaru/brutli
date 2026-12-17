@@ -39,6 +39,14 @@ impl<'a> BulkReader<'a> {
         input_len.saturating_sub(8) / 2
     }
 
+    pub(super) fn into_parts(self) -> (u64, u32, &'a [u8]) {
+        (self.word, self.bits, self.tail)
+    }
+
+    pub(super) fn from_parts(word: u64, bits: u32, tail: &'a [u8]) -> Self {
+        Self { word, bits, tail }
+    }
+
     pub(super) fn has_command(&self) -> bool {
         self.tail.len() >= BULK_INPUT
     }

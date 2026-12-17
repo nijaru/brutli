@@ -232,7 +232,7 @@ impl CompressedBlock {
                         count = count.min(capacity);
                         let dst = &mut output[output_cursor..output_cursor + count];
                         let n = if count >= 256 && literals.trees.len() > 1 {
-                            literals.decode_long(dst, previous, &mut bits);
+                            bits = literals.decode_long(dst, previous, bits);
                             count
                         } else {
                             literals.decode(dst, previous, |tree| Some(bits.symbol(tree)))
@@ -493,9 +493,40 @@ impl<'a> LiteralBlock<'a> {
     // Only long runs amortize resolving all 64 contexts. Keep this scratch
     // table off the ordinary command path and local to the current block.
     #[inline(never)]
-    fn decode_long(&self, output: &mut [u8], previous: (u8, u8), bits: &mut BulkReader<'_>) {
+    fn decode_long<'b>(
+        &self,
+        output: &mut [u8],
+        (mut prev, prev2): (u8, u8),
+        bits: BulkReader<'b>,
+    ) -> BulkReader<'b> {
+        let (mut word, mut available, mut tail) = bits.into_parts();
         let trees: [_; 64] = std::array::from_fn(|i| &self.trees[usize::from(self.map[i])]);
-        self.decode_contexts(output, previous, |id| Some(bits.symbol(trees[id])));
+        let mut context = self.mode.id(prev, prev2);
+        for byte in output {
+            if available < 15 {
+                let next = u64::from_le_bytes(*tail.first_chunk().unwrap());
+                let advance = (63 - available) / 8;
+                tail = &tail[advance as usize..];
+                word |= next << available;
+                available += advance * 8;
+            }
+            let second = if self.tagged {
+                self.mode.second_bits(prev)
+            } else {
+                0
+            };
+            let (literal, n) = trees[usize::from(context)].lookup(word as usize);
+            word >>= n;
+            available -= u32::from(n);
+            *byte = literal as u8;
+            context = if self.tagged {
+                (literal >> 8) as u8 | second
+            } else {
+                self.mode.id(*byte, prev)
+            };
+            prev = *byte;
+        }
+        BulkReader::from_parts(word, available, tail)
     }
 
     #[inline(always)]
@@ -693,7 +724,7 @@ mod tests {
                 let mut actual = [0; 1024];
                 let mut bulk_reader = BitReader::default();
                 let mut bits = super::BulkReader::new(&bulk_reader, &input);
-                block.decode_long(&mut actual, previous, &mut bits);
+                bits = block.decode_long(&mut actual, previous, bits);
                 let mut consumed = input.len() - bits.finish(&mut bulk_reader);
                 bulk_reader.return_lookahead(0, &mut consumed);
                 assert_eq!(actual, expected);
