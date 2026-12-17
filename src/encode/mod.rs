@@ -137,16 +137,15 @@ pub(super) fn compress_with_config(input: &[u8], config: EncoderConfig) -> Vec<u
         return fragment::compress(input, config);
     }
     if input.len() > MAX_META_BLOCK_SIZE {
-        return try_compress_stream_or_fallback(input, config);
+        let candidate = greedy::compress_stream(input, config);
+        return choose_against_stored(input, candidate, config);
     }
 
     if let Some(candidate) = try_periodic_compressed(input, config) {
         return choose_against_stored(input, candidate, config);
     }
 
-    if config.quality() != 0
-        && let Some(candidate) = greedy::try_compress(input, config)
-    {
+    if let Some(candidate) = greedy::try_compress(input, config) {
         if candidate.len() <= input.len() {
             return candidate;
         }
@@ -176,28 +175,24 @@ pub(super) fn compress_with_config(input: &[u8], config: EncoderConfig) -> Vec<u
     compress_stored(input, config)
 }
 
-/// Compare multi-metablock output against storing the entire input.
-fn try_compress_stream_or_fallback(input: &[u8], config: EncoderConfig) -> Vec<u8> {
-    if config.quality() != 0
-        && let Some(candidate) = greedy::try_compress_stream(input, config)
-        && candidate.len() < compress_stored(input, config).len()
-    {
+fn choose_against_stored(input: &[u8], candidate: Vec<u8>, config: EncoderConfig) -> Vec<u8> {
+    if candidate.len() <= input.len() || candidate.len() < stored_size(input, config) {
         return candidate;
     }
+    drop(candidate);
     compress_stored(input, config)
 }
 
-fn choose_against_stored(input: &[u8], candidate: Vec<u8>, config: EncoderConfig) -> Vec<u8> {
-    if candidate.len() <= input.len() {
-        return candidate;
+// Stored payloads start and end byte-aligned. Serialize just the framing
+// to account for window bits, variable length fields and final padding.
+fn stored_size(input: &[u8], config: EncoderConfig) -> usize {
+    let mut framing = BitWriter::default();
+    write_window_bits(&mut framing, config.window_bits());
+    for chunk in input.chunks(MAX_META_BLOCK_SIZE) {
+        write_stored_header(&mut framing, chunk.len());
     }
-
-    let stored = compress_stored(input, config);
-    if candidate.len() < stored.len() {
-        candidate
-    } else {
-        stored
-    }
+    write_final_empty_metablock(&mut framing);
+    input.len() + framing.bit_len().div_ceil(8)
 }
 
 fn compress_stored(input: &[u8], config: EncoderConfig) -> Vec<u8> {
@@ -411,17 +406,18 @@ fn write_simple_compressed_header(
 }
 
 fn write_uncompressed_metablock(writer: &mut BitWriter, input: &[u8]) {
-    assert!(!input.is_empty());
-    assert!(input.len() <= MAX_META_BLOCK_SIZE);
+    write_stored_header(writer, input.len());
+    writer.write_bytes(input);
+}
 
+fn write_stored_header(writer: &mut BitWriter, length: usize) {
+    assert!((1..=MAX_META_BLOCK_SIZE).contains(&length));
     writer.write_bits(0, 1); // ISLAST
-
-    let nibbles = nibbles_for_length(input.len());
+    let nibbles = nibbles_for_length(length);
     writer.write_bits(u64::from(nibbles - 4), 2); // MNIBBLES
-    writer.write_bits((input.len() - 1) as u64, nibbles * 4); // MLEN - 1
+    writer.write_bits((length - 1) as u64, nibbles * 4); // MLEN - 1
     writer.write_bits(1, 1); // ISUNCOMPRESSED
     writer.align_to_byte();
-    writer.write_bytes(input);
 }
 
 fn write_final_empty_metablock(writer: &mut BitWriter) {
@@ -449,6 +445,21 @@ mod tests {
 
     fn default_config() -> EncoderConfig {
         EncoderConfig::new(DEFAULT_WINDOW_BITS, 5, crate::EncoderMode::Generic).unwrap()
+    }
+
+    #[test]
+    fn stored_size_matches_serialized_stream() {
+        let data = vec![0; MAX_META_BLOCK_SIZE + 1];
+        for window in [16, 17, 22] {
+            let config = EncoderConfig::new(window, 5, crate::EncoderMode::Generic).unwrap();
+            for length in [0, 1, 65536, 65537, 1 << 20, (1 << 20) + 1, data.len()] {
+                let input = &data[..length];
+                assert_eq!(
+                    super::stored_size(input, config),
+                    compress_stored(input, config).len()
+                );
+            }
+        }
     }
 
     #[test]

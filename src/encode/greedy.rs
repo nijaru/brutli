@@ -578,10 +578,8 @@ pub(super) fn emit_chunk(
 
 /// Keep match history across metablocks. Stored chunks contribute history
 /// but must not change the decoder's recent-distance ring.
-pub(super) fn try_compress_stream(input: &[u8], config: EncoderConfig) -> Option<Vec<u8>> {
-    if input.len() <= MAX_META_BLOCK_SIZE {
-        return None;
-    }
+pub(super) fn compress_stream(input: &[u8], config: EncoderConfig) -> Vec<u8> {
+    debug_assert!(input.len() > MAX_META_BLOCK_SIZE);
 
     let mut finder = MatchFinder::new(
         config.max_backward_distance(),
@@ -604,10 +602,10 @@ pub(super) fn try_compress_stream(input: &[u8], config: EncoderConfig) -> Option
         );
     }
 
-    Some(writer.finish())
+    writer.finish()
 }
 
-/// Bit cost of a stored metabock: ISLAST + MNIBBLES + MLEN + ISUNCOMPRESSED,
+/// Bit cost of a stored metablock: ISLAST + MNIBBLES + MLEN + ISUNCOMPRESSED,
 /// zero-padded to a byte boundary, plus the raw data.
 pub(super) fn stored_chunk_bits(length: usize) -> usize {
     let header = 4 + 4 * usize::from(nibbles_for_length(length));
@@ -801,7 +799,7 @@ mod tests {
     use super::super::{DEFAULT_WINDOW_BITS, EncoderConfig, MAX_META_BLOCK_SIZE, compress_stored};
     use super::{
         COMPLEX_UTF8_CONTEXT_MAP, SIMPLE_UTF8_CONTEXT_MAP, choose_q5_literal_context,
-        stored_chunk_bits, try_compress, try_compress_stream, window_header_bits,
+        compress_stream, stored_chunk_bits, try_compress, window_header_bits,
     };
     use crate::decompress;
 
@@ -984,7 +982,7 @@ mod tests {
         let mut source = unit.repeat(MAX_META_BLOCK_SIZE / unit.len() + 2);
         source.truncate(MAX_META_BLOCK_SIZE + 4096);
 
-        let encoded = try_compress_stream(&source, default_config()).unwrap();
+        let encoded = compress_stream(&source, default_config());
         assert!(encoded.len() < source.len() / 10);
         assert_eq!(decompress(&encoded, source.len()).unwrap(), source);
 
@@ -1012,7 +1010,7 @@ mod tests {
             chunk.copy_from_slice(&state.to_le_bytes());
         }
 
-        let encoded = try_compress_stream(&source, default_config()).unwrap();
+        let encoded = compress_stream(&source, default_config());
         assert_eq!(encoded, compress_stored(&source, default_config()));
         assert_eq!(decompress(&encoded, source.len()).unwrap(), source);
 
