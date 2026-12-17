@@ -9,12 +9,6 @@ pub(super) enum DistanceError {
     InvalidShortDistance,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct Distance {
-    pub(super) value: usize,
-    pub(super) should_push: bool,
-}
-
 #[derive(Debug, Clone)]
 pub(super) struct RecentDistances {
     values: [usize; 4],
@@ -64,88 +58,43 @@ impl RecentDistances {
             .filter(|&distance| distance != 0)
             .ok_or(DistanceError::InvalidShortDistance)
     }
-}
 
-#[derive(Debug, Clone, Copy)]
-pub(super) enum DistanceDecoder {
-    Resolved(Distance),
-    Extra {
-        bits: u8,
-        postfix_bits: u8,
-        direct_codes: u16,
-        hcode: u16,
-        lcode: u16,
-    },
-}
-
-impl DistanceDecoder {
-    pub(super) fn new(
+    /// The caller retains the symbol if the extra bits are incomplete.
+    #[inline]
+    pub(super) fn decode(
+        &self,
         symbol: u16,
         postfix_bits: u8,
         direct_codes: u16,
-        recent: &RecentDistances,
-    ) -> Result<Self, DistanceError> {
-        let alphabet_size = distance_alphabet_size(postfix_bits, direct_codes);
-        if symbol >= alphabet_size {
-            return Err(DistanceError::InvalidSymbol);
-        }
-
-        let state = if symbol < SHORT_CODE_COUNT {
-            Self::Resolved(Distance {
-                value: recent.resolve_short(symbol)?,
-                should_push: symbol != 0,
-            })
-        } else if symbol < SHORT_CODE_COUNT + direct_codes {
-            Self::Resolved(Distance {
-                value: usize::from(symbol - SHORT_CODE_COUNT + 1),
-                should_push: true,
-            })
-        } else {
-            let code = symbol - direct_codes - SHORT_CODE_COUNT;
-            let hcode = code >> postfix_bits;
-            let postfix_mask = (1_u16 << postfix_bits) - 1;
-            let lcode = code & postfix_mask;
-            let bits = 1 + (code >> (postfix_bits + 1));
-            debug_assert!(bits <= MAX_DISTANCE_BITS);
-            Self::Extra {
-                bits: bits as u8,
-                postfix_bits,
-                direct_codes,
-                hcode,
-                lcode,
-            }
-        };
-
-        Ok(state)
-    }
-
-    pub(super) fn decode(
-        self,
         reader: &mut BitReader,
         input: &[u8],
         cursor: &mut usize,
-    ) -> Option<Distance> {
-        match self {
-            Self::Resolved(distance) => Some(distance),
-            Self::Extra {
-                bits,
-                postfix_bits,
-                direct_codes,
-                hcode,
-                lcode,
-            } => {
-                let extra = reader.read_bits(input, cursor, u32::from(bits))? as usize;
-                let offset = ((2 + usize::from(hcode & 1)) << bits) - 4;
-                let value = ((offset + extra) << postfix_bits)
-                    + usize::from(lcode)
-                    + usize::from(direct_codes)
-                    + 1;
-                Some(Distance {
-                    value,
-                    should_push: true,
-                })
-            }
+    ) -> Result<Option<usize>, DistanceError> {
+        if symbol < SHORT_CODE_COUNT {
+            return self.resolve_short(symbol).map(Some);
         }
+        if symbol >= distance_alphabet_size(postfix_bits, direct_codes) {
+            return Err(DistanceError::InvalidSymbol);
+        }
+        let raw = symbol - SHORT_CODE_COUNT;
+        if raw < direct_codes {
+            return Ok(Some(usize::from(raw) + 1));
+        }
+        let code = raw - direct_codes;
+        let high = code >> postfix_bits;
+        let bits = 1 + (high >> 1);
+        debug_assert!(bits <= MAX_DISTANCE_BITS);
+        let Some(extra) = reader.read_bits(input, cursor, u32::from(bits)) else {
+            return Ok(None);
+        };
+        let low = code & ((1 << postfix_bits) - 1);
+        let offset = ((2 + usize::from(high & 1)) << bits) - 4;
+        Ok(Some(
+            ((offset + extra as usize) << postfix_bits)
+                + usize::from(low)
+                + usize::from(direct_codes)
+                + 1,
+        ))
     }
 }
 
@@ -156,7 +105,7 @@ fn distance_alphabet_size(postfix_bits: u8, direct_codes: u16) -> u16 {
 
 #[cfg(test)]
 mod tests {
-    use super::{DistanceDecoder, DistanceError, RecentDistances, distance_alphabet_size};
+    use super::{DistanceError, RecentDistances, distance_alphabet_size};
     use crate::decode::bit_reader::BitReader;
 
     #[test]
@@ -198,35 +147,42 @@ mod tests {
         let mut cursor = 0;
 
         for (symbol, expected) in [(16, 1), (17, 2), (18, 3), (19, 4)] {
-            let decoder = DistanceDecoder::new(symbol, 0, 4, &recent).unwrap();
-            let distance = decoder.decode(&mut reader, &[], &mut cursor).unwrap();
-            assert_eq!(distance.value, expected);
-            assert!(distance.should_push);
+            assert_eq!(
+                recent.decode(symbol, 0, 4, &mut reader, &[], &mut cursor),
+                Ok(Some(expected))
+            );
         }
     }
 
     #[test]
     fn decodes_postfix_distance_extra_bits() {
         let recent = RecentDistances::default();
-        let decoder = DistanceDecoder::new(28, 2, 12, &recent).unwrap();
         let mut reader = BitReader::default();
-        let mut cursor = 0;
-
-        let distance = decoder.decode(&mut reader, &[1], &mut cursor).unwrap();
-        assert_eq!(distance.value, 17);
-        assert!(distance.should_push);
+        assert_eq!(recent.decode(28, 2, 12, &mut reader, &[], &mut 0), Ok(None));
+        assert_eq!(
+            recent.decode(28, 2, 12, &mut reader, &[1], &mut 0),
+            Ok(Some(17))
+        );
     }
 
     #[test]
-    fn symbol_zero_reuses_without_requesting_push() {
+    fn resumes_extra_bits_across_input_slices() {
         let recent = RecentDistances::default();
-        let decoder = DistanceDecoder::new(0, 0, 0, &recent).unwrap();
         let mut reader = BitReader::default();
         let mut cursor = 0;
-        let distance = decoder.decode(&mut reader, &[], &mut cursor).unwrap();
-
-        assert_eq!(distance.value, recent.last());
-        assert!(!distance.should_push);
+        // Symbol 32 needs nine extra bits; the next field starts in byte two.
+        assert_eq!(
+            recent.decode(32, 0, 0, &mut reader, &[0xaa], &mut cursor),
+            Ok(None)
+        );
+        assert_eq!(cursor, 1);
+        cursor = 0;
+        assert_eq!(
+            recent.decode(32, 0, 0, &mut reader, &[0x55], &mut cursor),
+            Ok(Some(1021 + 0x1aa))
+        );
+        assert_eq!(cursor, 1);
+        assert_eq!(reader.read_bits(&[], &mut 0, 7), Some(0x2a));
     }
 
     #[test]
@@ -236,7 +192,7 @@ mod tests {
 
         let recent = RecentDistances::default();
         assert!(matches!(
-            DistanceDecoder::new(520, 3, 120, &recent),
+            recent.decode(520, 3, 120, &mut BitReader::default(), &[], &mut 0),
             Err(DistanceError::InvalidSymbol)
         ));
     }

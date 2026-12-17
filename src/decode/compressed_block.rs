@@ -5,7 +5,7 @@ use super::compressed_header::CompressedHeader;
 use super::compressed_trees::CompressedTrees;
 use super::context::LiteralContextMode;
 use super::dictionary::{self, DictionaryError};
-use super::distance::{DistanceDecoder, DistanceError, RecentDistances};
+use super::distance::{DistanceError, RecentDistances};
 use super::history::{HistoryError, Output};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -285,13 +285,15 @@ impl CompressedBlock {
                         .consume(&self.header.distance_partition, 1);
                     symbol
                 };
-                let decoder = DistanceDecoder::new(
+                let Some(distance) = recent_distances.decode(
                     symbol,
                     self.header.distance_postfix_bits,
                     self.header.num_direct_distance_codes,
-                    recent_distances,
-                )?;
-                let Some(distance) = decoder.decode(reader, input, input_cursor) else {
+                    reader,
+                    input,
+                    input_cursor,
+                )?
+                else {
                     self.phase = Phase::Distance {
                         copy_length,
                         symbol: Some(symbol),
@@ -299,13 +301,10 @@ impl CompressedBlock {
                     break 'commands CompressedStatus::NeedInput;
                 };
 
-                let is_lz77 = self.begin_copy(
-                    copy_length,
-                    distance.value,
-                    history.distance_limit(output_cursor),
-                )?;
-                if distance.should_push && is_lz77 {
-                    recent_distances.push(distance.value);
+                let is_lz77 =
+                    self.begin_copy(copy_length, distance, history.distance_limit(output_cursor))?;
+                if symbol != 0 && is_lz77 {
+                    recent_distances.push(distance);
                 }
             }
 
@@ -525,6 +524,32 @@ mod tests {
 
         assert_eq!(result.status, CompressedStatus::Done);
         assert_eq!(&output, b"xxxxxx");
+    }
+
+    #[test]
+    fn explicit_zero_does_not_shift_the_next_recent_distance() {
+        let mut codes = trees(0, 128, 0);
+        codes.distance[0] = PrefixCode::from_code_lengths(&[1, 1]).unwrap();
+        let mut block = CompressedBlock::new(header(0), codes, 4);
+        let mut history = History::new(10);
+        history.push_slice(b"abcdefghijk");
+        let mut recent = RecentDistances::default();
+        let mut output = [0; 4];
+        // Two length-two copies: symbol 0 reuses distance 4, then symbol 1
+        // must still select distance 11 rather than a duplicate of 4.
+        let result = block
+            .process(
+                &mut BitReader::default(),
+                &[0b10],
+                &mut 0,
+                &mut output,
+                &mut history,
+                &mut recent,
+            )
+            .unwrap();
+        assert_eq!(result.status, CompressedStatus::Done);
+        assert_eq!(&output, b"hicd");
+        assert_eq!(recent.last(), 11);
     }
 
     #[test]

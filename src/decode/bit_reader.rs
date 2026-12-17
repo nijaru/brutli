@@ -15,7 +15,7 @@ impl BitReader {
 
     /// Refill once for several symbols. A Brotli code is at most 15 bits,
     /// so appending 32 bits when below that threshold always fits.
-    #[inline]
+    #[inline(always)]
     pub(super) fn read_body_symbol(
         &mut self,
         input: &[u8],
