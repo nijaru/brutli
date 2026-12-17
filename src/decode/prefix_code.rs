@@ -28,6 +28,25 @@ pub(super) struct Entry {
 }
 
 impl PrefixCode {
+    /// Literal leaves need only eight symbol bits. Cache their contribution
+    /// to the next context in the high byte, leaving branch offsets intact.
+    pub(super) fn tag_literals(&mut self, mode: super::context::LiteralContextMode) {
+        let tag = |value: &mut u16| {
+            let byte = *value as u8;
+            *value = u16::from_le_bytes([byte, mode.previous_bits(byte)]);
+        };
+        match self {
+            Self::Single(v) => tag(v),
+            Self::Table { entries, .. } => {
+                for entry in entries {
+                    if entry.bits != 0 {
+                        tag(&mut entry.value);
+                    }
+                }
+            }
+        }
+    }
+
     pub(super) fn single(symbol: u16) -> Self {
         Self::Single(symbol)
     }

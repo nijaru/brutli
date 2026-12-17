@@ -19,8 +19,15 @@ impl LiteralContextMode {
 
     #[inline]
     pub(crate) fn id(self, previous: u8, second_previous: u8) -> u8 {
-        let table = &CONTEXTS[self as usize];
-        table.previous[usize::from(previous)] | table.second[usize::from(second_previous)]
+        self.previous_bits(previous) | self.second_bits(second_previous)
+    }
+
+    pub(super) fn previous_bits(self, byte: u8) -> u8 {
+        CONTEXTS[self as usize].previous[usize::from(byte)]
+    }
+
+    pub(super) fn second_bits(self, byte: u8) -> u8 {
+        CONTEXTS[self as usize].second[usize::from(byte)]
     }
 
     const fn classify(self, previous: u8, second_previous: u8) -> u8 {

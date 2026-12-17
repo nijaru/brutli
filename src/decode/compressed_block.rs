@@ -85,7 +85,15 @@ enum Phase {
 }
 
 impl CompressedBlock {
-    pub(super) fn new(header: CompressedHeader, trees: CompressedTrees, length: usize) -> Self {
+    pub(super) fn new(header: CompressedHeader, mut trees: CompressedTrees, length: usize) -> Self {
+        // Trees can be shared across block types with different modes.
+        // Tag for the first mode only; other modes use the raw low byte.
+        if trees.literal.len() > 1 {
+            let mode = LiteralContextMode::from_bits(header.literal_context_modes[0]);
+            for tree in &mut trees.literal {
+                tree.tag_literals(mode);
+            }
+        }
         Self {
             trees,
 
@@ -467,6 +475,7 @@ impl CompressedBlock {
 
 struct LiteralBlock<'a> {
     mode: LiteralContextMode,
+    tagged: bool,
     map: &'a [u8],
     trees: &'a [PrefixCode],
 }
@@ -475,6 +484,7 @@ impl<'a> LiteralBlock<'a> {
     fn new(header: &'a CompressedHeader, codes: &'a CompressedTrees, block: usize) -> Self {
         Self {
             mode: LiteralContextMode::from_bits(header.literal_context_modes[block]),
+            tagged: header.literal_context_modes[block] == header.literal_context_modes[0],
             map: &header.literal_context_map[block * 64..][..64],
             trees: &codes.literal,
         }
@@ -513,16 +523,21 @@ impl<'a> LiteralBlock<'a> {
     fn decode_contexts(
         &self,
         output: &mut [u8],
-        (mut prev, mut prev2): (u8, u8),
+        (mut prev, prev2): (u8, u8),
         mut read: impl FnMut(usize) -> Option<u16>,
     ) -> usize {
+        let mut context = self.mode.id(prev, prev2);
         for (index, byte) in output.iter_mut().enumerate() {
-            let context = usize::from(self.mode.id(prev, prev2));
-            let Some(literal) = read(context) else {
+            let Some(literal) = read(usize::from(context)) else {
                 return index;
             };
             *byte = literal as u8;
-            (prev, prev2) = (*byte, prev);
+            context = if self.tagged {
+                (literal >> 8) as u8 | self.mode.second_bits(prev)
+            } else {
+                self.mode.id(*byte, prev)
+            };
+            prev = *byte;
         }
         output.len()
     }
@@ -647,6 +662,7 @@ mod tests {
         for mode in 0..4 {
             let block = super::LiteralBlock {
                 mode: super::LiteralContextMode::from_bits(mode),
+                tagged: false,
                 map: &map,
                 trees: &trees,
             };
@@ -660,18 +676,33 @@ mod tests {
                 }),
                 expected.len()
             );
-            let mut actual = [0; 1024];
-            let mut bulk_reader = BitReader::default();
-            let mut bits = super::BulkReader::new(&bulk_reader, &input);
-            block.decode_long(&mut actual, previous, &mut bits);
-            let mut consumed = input.len() - bits.finish(&mut bulk_reader);
-            bulk_reader.return_lookahead(0, &mut consumed);
-            assert_eq!(actual, expected);
-            assert_eq!(consumed, cursor);
-            assert_eq!(
-                bulk_reader.peek16(&input[consumed..]),
-                reader.peek16(&input[cursor..])
-            );
+            // The first block type selects the tag. A later block type
+            // can share those same trees under a different context mode.
+            for first in 0..4 {
+                let mut header = header(0);
+                header.literal_context_modes = vec![first, mode];
+                header.literal_context_map = map.repeat(2);
+                header.num_literal_trees = trees.len() as u16;
+                let codes = CompressedTrees {
+                    literal: trees.to_vec(),
+                    command: vec![PrefixCode::single(0)],
+                    distance: vec![PrefixCode::single(0)],
+                };
+                let compressed = CompressedBlock::new(header, codes, expected.len());
+                let block = super::LiteralBlock::new(&compressed.header, &compressed.trees, 1);
+                let mut actual = [0; 1024];
+                let mut bulk_reader = BitReader::default();
+                let mut bits = super::BulkReader::new(&bulk_reader, &input);
+                block.decode_long(&mut actual, previous, &mut bits);
+                let mut consumed = input.len() - bits.finish(&mut bulk_reader);
+                bulk_reader.return_lookahead(0, &mut consumed);
+                assert_eq!(actual, expected);
+                assert_eq!(consumed, cursor);
+                assert_eq!(
+                    bulk_reader.peek16(&input[consumed..]),
+                    reader.peek16(&input[cursor..])
+                );
+            }
         }
     }
 
