@@ -21,6 +21,44 @@ impl From<PrefixCodeError> for ComplexPrefixCodeError {
     }
 }
 
+// The code-length alphabet has only 18 symbols and at most five bits per
+// code. Each entry packs the symbol above a three-bit consumption count.
+#[derive(Debug)]
+struct CodeLengthTable([u8; 32]);
+
+impl CodeLengthTable {
+    // The caller has checked that the code is complete or a singleton.
+    fn new(lengths: &[u8; 18]) -> Self {
+        let mut table = [0; 32];
+        let mut next = 0_u8;
+        for bits in 1..=5 {
+            for (symbol, &length) in lengths.iter().enumerate() {
+                if length != bits {
+                    continue;
+                }
+                let entry = (symbol as u8) << 3 | bits;
+                for _ in 0..(32 >> bits) {
+                    table[usize::from(next.reverse_bits() >> 3)] = entry;
+                    next += 1;
+                }
+            }
+        }
+        if next != 32 {
+            // A singleton consumes no bits regardless of its declared length.
+            return Self([table[0] & !7; 32]);
+        }
+        Self(table)
+    }
+
+    #[inline]
+    fn decode(&self, reader: &mut BitReader, input: &[u8], cursor: &mut usize) -> Option<u8> {
+        let key = reader.peek16(&input[*cursor..]) & 31;
+        let entry = self.0[usize::from(key)];
+        reader.read_bits(input, cursor, u32::from(entry & 7))?;
+        Some(entry >> 3)
+    }
+}
+
 #[derive(Debug)]
 pub(super) struct ComplexPrefixCodeDecoder {
     alphabet_size: u16,
@@ -30,7 +68,7 @@ pub(super) struct ComplexPrefixCodeDecoder {
     code_length_lengths: [u8; 18],
     code_length_space: i16,
     code_length_nonzero: u8,
-    code_length_code: Option<PrefixCode>,
+    code_length_code: CodeLengthTable,
     lengths: Vec<u8>,
     symbol_index: usize,
     previous_nonzero: u8,
@@ -60,7 +98,7 @@ impl ComplexPrefixCodeDecoder {
             code_length_lengths: [0; 18],
             code_length_space: 32,
             code_length_nonzero: 0,
-            code_length_code: None,
+            code_length_code: CodeLengthTable([0; 32]),
             lengths: vec![0; usize::from(alphabet_size)],
             symbol_index: 0,
             previous_nonzero: INITIAL_REPEATED_CODE_LENGTH,
@@ -103,8 +141,7 @@ impl ComplexPrefixCodeDecoder {
                         return Err(ComplexPrefixCodeError::InvalidCodeLengthAlphabet);
                     }
 
-                    self.code_length_code =
-                        Some(PrefixCode::from_code_lengths(&self.code_length_lengths)?);
+                    self.code_length_code = CodeLengthTable::new(&self.code_length_lengths);
                     self.state = State::CodeLengths;
                 }
                 State::CodeLengths => {
@@ -115,20 +152,14 @@ impl ComplexPrefixCodeDecoder {
                         return Err(ComplexPrefixCodeError::UnusedCodeSpace);
                     }
 
-                    let code = self
-                        .code_length_code
-                        .as_ref()
-                        .expect("code-length prefix code is initialized before decoding lengths");
-                    let Some(symbol) = code.decode(reader, input, cursor) else {
+                    let Some(symbol) = self.code_length_code.decode(reader, input, cursor) else {
                         return Ok(None);
                     };
 
                     match symbol {
-                        0..=15 => self.push_length(symbol as u8)?,
+                        0..=15 => self.push_length(symbol)?,
                         16 | 17 => {
-                            self.state = State::RepeatExtra {
-                                symbol: symbol as u8,
-                            };
+                            self.state = State::RepeatExtra { symbol };
                         }
                         _ => unreachable!("code-length alphabet is limited to symbols 0..=17"),
                     }
@@ -322,6 +353,35 @@ mod tests {
                 }
             }
             bytes
+        }
+    }
+
+    #[test]
+    fn code_length_table_matches_general_decoder_for_every_key() {
+        let mut singleton = [0; 18];
+        singleton[17] = 5;
+        let mut mixed = [0; 18];
+        mixed[12..].copy_from_slice(&[5, 3, 1, 4, 2, 5]);
+        let mut full = [4; 18];
+        full[14..].fill(5);
+        for lengths in [singleton, mixed, full] {
+            let table = super::CodeLengthTable::new(&lengths);
+            let general = super::PrefixCode::from_code_lengths(&lengths).unwrap();
+            for key in 0..32 {
+                let input = [key, 0xab];
+                let mut a = BitReader::default();
+                let mut b = BitReader::default();
+                let (mut i, mut j) = (0, 0);
+                assert_eq!(
+                    table.decode(&mut a, &input, &mut i).map(u16::from),
+                    general.decode(&mut b, &input, &mut j)
+                );
+                assert_eq!(i, j);
+                assert_eq!(
+                    a.read_bits(&input, &mut i, 11),
+                    b.read_bits(&input, &mut j, 11)
+                );
+            }
         }
     }
 
