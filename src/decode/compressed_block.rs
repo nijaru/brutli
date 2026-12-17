@@ -222,11 +222,13 @@ impl CompressedBlock {
                     let produced = if count.min(capacity) >= 8 {
                         let mut bits = BulkReader::new(reader, &input[*input_cursor..]);
                         count = count.min(capacity);
-                        let n = literals.decode(
-                            &mut output[output_cursor..output_cursor + count],
-                            previous,
-                            |tree| Some(bits.symbol(tree)),
-                        );
+                        let dst = &mut output[output_cursor..output_cursor + count];
+                        let n = if count >= 256 && literals.trees.len() > 1 {
+                            literals.decode_long(dst, previous, &mut bits);
+                            count
+                        } else {
+                            literals.decode(dst, previous, |tree| Some(bits.symbol(tree)))
+                        };
                         *input_cursor = input.len() - bits.finish(reader);
                         n
                     } else {
@@ -478,11 +480,19 @@ impl<'a> LiteralBlock<'a> {
         }
     }
 
+    // Only long runs amortize resolving all 64 contexts. Keep this scratch
+    // table off the ordinary command path and local to the current block.
+    #[inline(never)]
+    fn decode_long(&self, output: &mut [u8], previous: (u8, u8), bits: &mut BulkReader<'_>) {
+        let trees: [_; 64] = std::array::from_fn(|i| &self.trees[usize::from(self.map[i])]);
+        self.decode_contexts(output, previous, |id| Some(bits.symbol(trees[id])));
+    }
+
     #[inline(always)]
     fn decode(
         &self,
         output: &mut [u8],
-        (mut prev, mut prev2): (u8, u8),
+        previous: (u8, u8),
         mut read: impl FnMut(&PrefixCode) -> Option<u16>,
     ) -> usize {
         if let [tree] = self.trees {
@@ -494,10 +504,21 @@ impl<'a> LiteralBlock<'a> {
             }
             return output.len();
         }
+        self.decode_contexts(output, previous, |id| {
+            read(&self.trees[usize::from(self.map[id])])
+        })
+    }
+
+    #[inline(always)]
+    fn decode_contexts(
+        &self,
+        output: &mut [u8],
+        (mut prev, mut prev2): (u8, u8),
+        mut read: impl FnMut(usize) -> Option<u16>,
+    ) -> usize {
         for (index, byte) in output.iter_mut().enumerate() {
             let context = usize::from(self.mode.id(prev, prev2));
-            let tree = &self.trees[usize::from(self.map[context])];
-            let Some(literal) = read(tree) else {
+            let Some(literal) = read(context) else {
                 return index;
             };
             *byte = literal as u8;
@@ -611,6 +632,46 @@ mod tests {
             literal: vec![PrefixCode::single(literal)],
             command: vec![PrefixCode::single(command)],
             distance: vec![PrefixCode::single(distance)],
+        }
+    }
+
+    #[test]
+    fn resolved_literal_contexts_match_incremental_decoding() {
+        let input: [u8; 2056] = std::array::from_fn(|i| (i * 137 + i / 7) as u8);
+        let trees = [
+            PrefixCode::from_code_lengths(&[8; 256]).unwrap(),
+            PrefixCode::from_code_lengths(&[7; 128]).unwrap(),
+            PrefixCode::single(243),
+        ];
+        let map: [u8; 64] = std::array::from_fn(|i| ((i ^ (i >> 3)) % trees.len()) as u8);
+        for mode in 0..4 {
+            let block = super::LiteralBlock {
+                mode: super::LiteralContextMode::from_bits(mode),
+                map: &map,
+                trees: &trees,
+            };
+            let previous = (197, 62);
+            let mut expected = [0; 1024];
+            let mut reader = BitReader::default();
+            let mut cursor = 0;
+            assert_eq!(
+                block.decode(&mut expected, previous, |tree| {
+                    tree.decode(&mut reader, &input, &mut cursor)
+                }),
+                expected.len()
+            );
+            let mut actual = [0; 1024];
+            let mut bulk_reader = BitReader::default();
+            let mut bits = super::BulkReader::new(&bulk_reader, &input);
+            block.decode_long(&mut actual, previous, &mut bits);
+            let mut consumed = input.len() - bits.finish(&mut bulk_reader);
+            bulk_reader.return_lookahead(0, &mut consumed);
+            assert_eq!(actual, expected);
+            assert_eq!(consumed, cursor);
+            assert_eq!(
+                bulk_reader.peek16(&input[consumed..]),
+                reader.peek16(&input[cursor..])
+            );
         }
     }
 
