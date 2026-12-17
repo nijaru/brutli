@@ -10,7 +10,8 @@ baselines, not architectures to reproduce. RFC 9841 is out of scope for now.
 Compare complete operations on the same machine, with the same build settings
 and inputs. Repeat measurements and report variation. Keep the reference
 revisions, corpus, window, quality and buffer sizes with the results. Use the
-[benchmark workflow](.github/workflows/benchmark.yml) for the latest stable Google Brotli build and the exact revisions used in each run.
+[benchmark workflow](.github/workflows/benchmark.yml) to resolve and record
+the stable references. Use held-out inputs before accepting a corpus win.
 
 - **Encode:** report compressed bytes alongside throughput. Quality numbers
   select implementation-specific strategies. Compare several settings before
@@ -26,10 +27,9 @@ revisions, corpus, window, quality and buffer sizes with the results. Use the
 
 ## Boundaries worth preserving
 
-Keep the codec independent of I/O. A specialized fast path is worthwhile when
-it improves measured performance and agrees with the general path at buffer
-boundaries. Never retain caller slices across calls. Preserve progress counts,
-stream termination and any unconsumed bytes.
+Keep the codec independent of I/O. Never retain caller slices across calls.
+Fast paths must preserve progress counts, unconsumed input and output bytes
+beyond the reported prefix.
 
 A decoder waiting for input has not seen a truncated stream until the caller
 signals EOF. Failures are terminal. Enforce configured output and window limits
@@ -41,6 +41,11 @@ When an encoder discards a candidate, only state the decoder can reconstruct
 from the chosen representation may carry forward. For example, storing a block
 preserves its bytes for later matches but must undo speculative distance updates.
 
+Compare serialized candidates including tree and switch overhead. Regional
+tree switches count literals, not source bytes: changing the parse moves those
+boundaries. The high-quality parser therefore uses global context prices and
+chooses regional trees after parsing.
+
 ## Dependencies and SIMD
 
 Brutli owns the codec algorithms. Use crates when their benefits in correctness,
@@ -48,18 +53,13 @@ performance or maintainability justify their build time, binary size, transitive
 dependencies and platform requirements. Keep implementation choices out of the
 public API.
 
-For SIMD on stable Rust, try [`fearless_simd`](https://docs.rs/fearless_simd/)
-first. Compare it with optimized scalar Rust on the target CPUs. Use
-architecture-specific intrinsics when a measured advantage justifies maintaining
-separate implementations.
+Start with safe, portable Rust and keep the public API safe. Profile before
+adding unsafe code or SIMD. For stable SIMD, try
+[`fearless_simd`](https://docs.rs/fearless_simd/) first. Measure against
+optimized scalar code on the target CPUs before maintaining separate paths.
+Document unsafe invariants with `SAFETY` comments and retain a portable fallback.
 
-## Evidence required for optimization
-
-Start with safe Rust and keep the public API safe. Use profiles to justify
-unsafe code or SIMD. First check whether the work can be removed or expressed
-efficiently in safe code. Isolate unsafe operations, document their invariants
-with `SAFETY` comments and keep a portable path for unsupported CPUs. Exercise
-optimized paths in differential tests and fuzzing.
+## Verification
 
 Check both directions against independent codecs. Self-round-trips can hide
 matching bugs. Cover quality and window settings, arbitrary buffer splits,

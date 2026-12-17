@@ -4,11 +4,9 @@ Brutli is a native Rust implementation of RFC 7932.
 The [design goal](DESIGN.md) is to compete with the fastest Brotli decoders
 and compress to fewer bytes at comparable speeds.
 
-**Status:** the decoder is functional and the encoder supports qualities
-`0..=11` with compressed and stored streams. The encoder is still under
-compatibility and corpus validation. Brutli is not ready for production use,
-does not implement RFC 9841, and does not aim for API compatibility with
-`rust-brotli`.
+**Experimental.** Both encoding and decoding support one-shot and incremental
+use. Brutli is not ready for production, does not implement RFC 9841, and is
+not a drop-in replacement for `rust-brotli`.
 
 ## Install
 
@@ -40,9 +38,10 @@ let mut output = [0_u8; 8192];
 let progress = decoder.process(&compressed, &mut output)?;
 ```
 
-`Decoder::with_output_limit` and `Decoder::with_max_window_bits` configure one
-limit at a time. The window limit is checked before history growth. Decode
-errors are terminal; create a new decoder for another stream.
+Advance by `progress.consumed` and use only `output[..progress.produced]`.
+Supply more input on `NeedInput` and a fresh output slice on `NeedOutput`.
+After supplying all input, call `finish` until `Done` unless `process`
+already returned `Done`. Decode errors are terminal.
 
 `DecoderReader<R>` implements `std::io::Read` for `R: BufRead`. It stops at the
 end of the first Brotli stream and preserves buffered trailing bytes:
@@ -65,7 +64,7 @@ The default one-shot encoder uses quality 5 and `WBITS=22`:
 
 ```rust
 let compressed = brutli::compress(b"Brotli data");
-let compressed = brutli::compress_with_quality(b"Brotli data", 9)?;
+let compressed = brutli::compress_with_quality(b"Brotli data", 11)?;
 ```
 
 `compress_with_options` accepts `EncoderOptions`:
@@ -76,7 +75,7 @@ use brutli::{EncoderMode, EncoderOptions, compress_with_options};
 let compressed = compress_with_options(
     b"Brotli data",
     EncoderOptions {
-        quality: 9,
+        quality: 10,
         window_bits: 22,
         mode: EncoderMode::Generic,
     },
@@ -86,19 +85,16 @@ let compressed = compress_with_options(
 For streaming, `Encoder::process` consumes the full input slice and buffers
 encoded bytes that don't fit in the output slice. Use small input chunks and
 drain pending output with empty input on `NeedOutput` to limit buffering.
-Call `finish` until it returns `Done`. `EncoderOptions` validates quality
-and window bits (`10..=24`).
+Call `finish` until it returns `Done`. The encoder accepts qualities
+`0..=11` and window bits `10..=24`.
 
-Qualities 5–9 share a greedy parser. Qualities 10 and 11 use a bounded
-shortest-path search and group literal contexts by the bytes left after
-matching. Quality 11 uses those symbol costs in a wider second search.
-When literal frequencies change across the input, both qualities also try
-switching trees between regions. The encoder compares actual bit counts,
-including headers, before choosing a parse. These settings trade speed and
-memory for smaller output.
+Qualities 0 and 1 use independent match searches per fragment. Qualities
+2–9 use greedy parsing, with the same search settings at 5–9. Qualities
+10 and 11 spend more time and memory searching for cheaper command sequences
+and adapting literal trees to the input. Quality 11 adds a wider second search.
 
-`EncoderMode::Font` selects Brotli's font distance parameters; other modes
-currently share the generic encoder path.
+`EncoderMode::Font` changes distance coding at quality 4 and above.
+`Text` and `Generic` currently use the same settings.
 
 ## Validation
 
@@ -121,16 +117,25 @@ cargo bench --bench decode
 cargo bench --bench encode
 ```
 
-The encode benchmark reports compressed sizes and throughput at qualities 1
-and 5. With `current-google-reference`, the decode benchmark also compares
-decoders on identical rust-brotli streams at qualities 5 and 11. These cases
-and the separate `corpus` encoder benchmark (qualities 5, 10 and 11) read
-files from a Google Brotli checkout at `google-brotli/`. The [benchmark workflow](.github/workflows/benchmark.yml)
-resolves the latest stable Google Brotli release once per run, then builds and
-links that commit with `current-google-reference`. The logs identify the Google
-and Rust reference versions and source revisions. On Linux,
-`scripts/profile-decode.sh` profiles the decoder, with an optional Google
-comparator via `GOOGLE_BROTLI_BUILD`.
+The default cases are synthetic. For real files, use the
+[benchmark workflow](.github/workflows/benchmark.yml). It resolves the latest
+stable Google Brotli release once, records reference revisions and links the
+C libraries with `current-google-reference`.
+
+| Benchmark | What it measures |
+| --- | --- |
+| `encode` | Compressed size and throughput at qualities 1 and 5 |
+| `corpus` | File compression at qualities 5, 10 and 11 |
+| `decode` | Direct buffers, 8 KiB output chunks and I/O adapters |
+
+The `corpus` benchmark and the real-file cases in `decode` need a Google
+Brotli checkout at `google-brotli/`. The latter also require
+`current-google-reference` and use identical **rust-brotli** streams at
+qualities 5 and 11 for every decoder.
+
+On Linux, `bash scripts/profile-decode.sh` uses `perf` and `jq`. Set
+`GOOGLE_BROTLI_BUILD` to the directory containing the static Google libraries
+to profile Alice at q5 and BinAST at q11 instead of synthetic inputs.
 
 ## License
 

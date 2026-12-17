@@ -389,12 +389,9 @@ impl fmt::Display for EncodeError {
 
 impl std::error::Error for EncodeError {}
 
-/// Encodes one complete RFC 7932 Brotli stream with the default `WBITS=22`.
+/// Encodes one RFC 7932 stream at quality 5 with `WBITS=22`.
 ///
-/// The current one-shot encoder uses a fast greedy LZ77 parse, canonical prefix
-/// codes, specialized short-period handling, and stored-block fallback for
-/// incompressible data. Use [`compress_with_window_bits`] to select another
-/// RFC 7932 window size.
+/// Use [`compress_with_options`] to change the quality, window or mode.
 #[must_use]
 pub fn compress(input: &[u8]) -> Vec<u8> {
     encode::compress(input)

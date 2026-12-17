@@ -176,8 +176,7 @@ pub(super) fn compress_with_config(input: &[u8], config: EncoderConfig) -> Vec<u
     compress_stored(input, config)
 }
 
-/// Greedy multi-metablock compression for inputs above the single-metablock
-/// cap, falling back to all-stored output when the parse finds no commands.
+/// Compare multi-metablock output against storing the entire input.
 fn try_compress_stream_or_fallback(input: &[u8], config: EncoderConfig) -> Vec<u8> {
     if config.quality() != 0
         && let Some(candidate) = greedy::try_compress_stream(input, config)

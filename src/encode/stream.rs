@@ -8,22 +8,10 @@ use super::{
     write_window_bits,
 };
 use crate::{EncodeProgress, EncodeStatus};
-/// Incremental greedy encoder core.
-///
-/// Accumulates caller input in a bounded window and emits one metablock each
-/// time `MAX_META_BLOCK_SIZE` unparsed bytes accumulate. The match finder's
-/// hash index and recent-distance ring persist across metablocks, so matches
-/// reference earlier output exactly as the decoder replays them. History
-/// beyond `max_backward_distance` bytes is compacted away, remapping the
-/// hash index; compaction only happens once the parse frontier has passed
-/// the window cap, so window-relative positions produce byte-identical
-/// output to the one-shot multi-metablock path.
-///
-/// Qualities 0 and 1 use the fragment paths instead: the emission unit is a
-/// fragment of `1 << window_bits` bytes (a fresh hash table per fragment;
-/// matches never cross fragment boundaries), the recent-distance ring
-/// threads across fragments, and the stream terminates with an empty last
-/// metablock exactly like the one-shot fragment output.
+
+/// Incremental encoder. Match history spans metablocks at qualities 2–11.
+/// Qualities 0 and 1 reset the hash table for each fragment but still carry
+/// the decoder's recent distances across fragment boundaries.
 #[derive(Debug)]
 pub(crate) struct StreamEncoder {
     config: EncoderConfig,
@@ -60,8 +48,6 @@ impl StreamEncoder {
         }
     }
 
-    /// The emission unit: the metablock cap for greedy qualities, the
-    /// fragment size (`1 << window_bits`) for the fragment qualities.
     fn chunk_cap(&self) -> usize {
         if self.config.quality() <= 1 {
             1_usize << self.config.window_bits()
@@ -151,11 +137,6 @@ impl StreamEncoder {
         self.drain(output)
     }
 
-    /// Emits the next chunk starting at the flush frontier. Greedy qualities
-    /// emit one metablock (compressed or stored) per chunk via the greedy
-    /// machinery; fragment qualities (0 and 1) emit one fragment of up to
-    /// `1 << window_bits` bytes via the fragment compressor (a sequence of
-    /// non-last metablocks, never a last metablock).
     fn emit(&mut self, is_last: bool) {
         debug_assert!(self.window.len() > self.flushed);
         if !self.started {
@@ -187,13 +168,8 @@ impl StreamEncoder {
         self.compact();
     }
 
-    /// Drops history that no future match can reference. Greedy qualities
-    /// keep exactly `max_backward_distance` history bytes, which is provably
-    /// sufficient: the finder clamps every backward distance to
-    /// `min(position, max_backward_distance)`, and compaction only runs
-    /// once the stream has passed the window cap. The fragment qualities
-    /// need no history at all — fragments are independent — so the window
-    /// drains to the flush frontier.
+    /// Retain only addressable history. Fragment searches never look back
+    /// across the flush frontier.
     fn compact(&mut self) {
         if self.config.quality() <= 1 {
             if self.flushed > 0 {

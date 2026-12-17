@@ -56,9 +56,8 @@ struct GreedySplits {
     distance: SplitResult,
 }
 
-/// One metablock of a greedy parse over `[chunk_start, chunk_end)`: the parsed
-/// commands with stream-absolute positions, plus everything needed to serialize
-/// the chunk as a single-tree or block-split metablock.
+/// A candidate parse and its single-tree and block-split encodings.
+/// Command positions are absolute within the supplied input.
 struct EncodingBundle {
     config: EncoderConfig,
     // Empty for one tree per block type; otherwise 64 tree IDs per type.
@@ -459,10 +458,7 @@ impl EncodingBundle {
         (best, distances)
     }
 
-    /// Serializes the smaller of the two compressed forms into `writer`.
-    /// `prefix_bits` is the bit length of the stream header the caller already
-    /// wrote; both candidates are compared as whole-stream byte sizes so the
-    /// single-metablock choice matches the legacy standalone-encoder choice.
+    /// Include the already-written prefix when rounding candidates to bytes.
     fn write_best(
         &self,
         writer: &mut BitWriter,
@@ -580,12 +576,8 @@ pub(super) fn emit_chunk(
     chunk_end
 }
 
-/// Compresses an input larger than one metablock as a stream of greedy
-/// metablocks, each at most `MAX_META_BLOCK_SIZE` bytes. The match finder
-/// state (hash index and recent distances) persists across metablocks so
-/// matches reference earlier output; per chunk the smaller of the compressed
-/// and stored forms is emitted, restoring the distance-cache snapshot when a
-/// chunk is stored.
+/// Keep match history across metablocks. Stored chunks contribute history
+/// but must not change the decoder's recent-distance ring.
 pub(super) fn try_compress_stream(input: &[u8], config: EncoderConfig) -> Option<Vec<u8>> {
     if input.len() <= MAX_META_BLOCK_SIZE {
         return None;
