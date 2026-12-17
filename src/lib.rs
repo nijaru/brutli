@@ -429,9 +429,10 @@ pub fn compress_with_window_bits(input: &[u8], window_bits: u8) -> Result<Vec<u8
 /// Encodes one complete Brotli stream using a selected quality level and the
 /// default `WBITS=22` window.
 ///
-/// Quality values from `0` through `11` are accepted. Higher values spend more
-/// work searching for matches. For incremental encoding, set
-/// [`EncoderOptions::quality`] and use [`Encoder::with_options`].
+/// Accepts qualities `0..=11`. Qualities 5–9 share a greedy parser. Qualities
+/// 10 and 11 spend more time and memory searching for cheaper command sequences.
+/// For incremental encoding, set [`EncoderOptions::quality`] and use
+/// [`Encoder::with_options`].
 pub fn compress_with_quality(input: &[u8], quality: u8) -> Result<Vec<u8>, EncodeError> {
     compress_with_options(
         input,

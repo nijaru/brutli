@@ -54,7 +54,7 @@ fn c_cli_reference_round_trips() {
     ];
 
     for (name, source) in sources {
-        for quality in [0, 1, 5, 9, 11] {
+        for quality in [0, 1, 5, 9, 10, 11] {
             let ours = brutli::compress_with_quality(&source, quality)
                 .unwrap_or_else(|error| panic!("{name} q{quality}: {error}"));
             let c_decoded = run_brotli(&["-d", "-c"], &ours);

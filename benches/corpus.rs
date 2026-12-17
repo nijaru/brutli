@@ -13,20 +13,13 @@ impl Case {
     fn from_file(name: &str) -> Self {
         let source = fs::read(format!("{GOOGLE_TESTDATA}/{name}"))
             .unwrap_or_else(|error| panic!("failed to read {name}: {error}"));
-        Self::new(source)
+        Self { source }
     }
 
     fn from_file_prefix(name: &str, bytes: usize) -> Self {
         let mut source = fs::read(format!("{GOOGLE_TESTDATA}/{name}"))
             .unwrap_or_else(|error| panic!("failed to read {name}: {error}"));
         source.truncate(bytes);
-        Self::new(source)
-    }
-
-    fn new(source: Vec<u8>) -> Self {
-        let brutli = brutli::compress(&source);
-        validate(&source, &brutli, "Brutli");
-        validate_google(&source);
         Self { source }
     }
 }
@@ -52,39 +45,30 @@ fn validate(source: &[u8], compressed: &[u8], encoder: &str) {
     assert_eq!(decoded, source, "{encoder} corpus fixture mismatch");
 }
 
+const QUALITIES: [u8; 3] = [5, 10, 11];
+
 fn print_ratio(name: &str, case: &Case) {
-    let brutli = brutli::compress(&case.source);
-
-    #[cfg(feature = "current-google-reference")]
-    {
-        let google = google_brotli_compress(&case.source);
-        println!(
-            "corpus {name}: source={} brutli={} google_q5={}",
-            case.source.len(),
-            brutli.len(),
-            google.len(),
+    let source = &case.source;
+    for quality in QUALITIES {
+        let encoded = brutli::compress_with_quality(source, quality).unwrap();
+        validate(source, &encoded, "Brutli");
+        print!(
+            "corpus {name} q{quality}: source={} brutli={}",
+            source.len(),
+            encoded.len()
         );
+        #[cfg(feature = "current-google-reference")]
+        {
+            let google = google_brotli_compress(source, quality);
+            validate(source, &google, "Google Brotli");
+            print!(" google={}", google.len());
+        }
+        println!();
     }
-
-    #[cfg(not(feature = "current-google-reference"))]
-    println!(
-        "corpus {name}: source={} brutli={}",
-        case.source.len(),
-        brutli.len(),
-    );
 }
 
 #[cfg(feature = "current-google-reference")]
-fn validate_google(source: &[u8]) {
-    let google = google_brotli_compress(source);
-    validate(source, &google, "Google Brotli");
-}
-
-#[cfg(not(feature = "current-google-reference"))]
-fn validate_google(_: &[u8]) {}
-
-#[cfg(feature = "current-google-reference")]
-fn google_brotli_compress(source: &[u8]) -> Vec<u8> {
+fn google_brotli_compress(source: &[u8], quality: u8) -> Vec<u8> {
     let capacity = unsafe {
         // SAFETY: The function only computes an upper bound from the supplied size.
         BrotliEncoderMaxCompressedSize(source.len())
@@ -96,7 +80,7 @@ fn google_brotli_compress(source: &[u8]) -> Vec<u8> {
         // pointer is valid for `capacity` bytes and `compressed_size` supplies
         // that capacity to the encoder.
         BrotliEncoderCompress(
-            5,
+            quality.into(),
             22,
             0,
             source.len(),
@@ -124,33 +108,26 @@ unsafe extern "C" {
     ) -> i32;
 }
 
-fn bench_brutli(bencher: divan::Bencher<'_, '_>, case: &'static Case) {
-    bencher
-        .counter(BytesCount::new(case.source.len()))
-        .bench(|| brutli::compress(divan::black_box(case.source.as_slice())));
-}
-
-#[cfg(feature = "current-google-reference")]
-fn bench_google(bencher: divan::Bencher<'_, '_>, case: &'static Case) {
-    bencher
-        .counter(BytesCount::new(case.source.len()))
-        .bench(|| google_brotli_compress(divan::black_box(case.source.as_slice())));
-}
-
 macro_rules! corpus_benches {
     ($name:ident, $case:ident) => {
         mod $name {
             use super::*;
 
-            #[divan::bench]
-            fn brutli(bencher: divan::Bencher<'_, '_>) {
-                bench_brutli(bencher, &$case);
+            #[divan::bench(args = QUALITIES)]
+            fn brutli(bencher: divan::Bencher<'_, '_>, quality: u8) {
+                let source = $case.source.as_slice();
+                bencher.counter(BytesCount::new(source.len())).bench(|| {
+                    brutli::compress_with_quality(divan::black_box(source), quality).unwrap()
+                });
             }
 
             #[cfg(feature = "current-google-reference")]
-            #[divan::bench]
-            fn google_brotli_q5(bencher: divan::Bencher<'_, '_>) {
-                bench_google(bencher, &$case);
+            #[divan::bench(args = QUALITIES)]
+            fn google_brotli(bencher: divan::Bencher<'_, '_>, quality: u8) {
+                let source = $case.source.as_slice();
+                bencher
+                    .counter(BytesCount::new(source.len()))
+                    .bench(|| google_brotli_compress(divan::black_box(source), quality));
             }
         }
     };

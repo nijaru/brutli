@@ -5,6 +5,7 @@ mod fragment;
 mod greedy;
 mod hash_tree;
 mod match_finder;
+mod optimal;
 mod prefix_code;
 mod static_dictionary;
 pub(crate) mod stream;

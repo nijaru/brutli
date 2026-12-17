@@ -89,7 +89,12 @@ drain pending output with empty input on `NeedOutput` to limit buffering.
 Call `finish` until it returns `Done`. `EncoderOptions` validates quality
 and window bits (`10..=24`).
 
-Quality levels `10` and `11` do not yet use Zopfli-style optimal parsing.
+Qualities 5–9 share a greedy parser. Qualities 10 and 11 use a bounded
+shortest-path search to improve that parse. Quality 11 adds a wider second
+pass using updated symbol costs. The encoder compares actual bit counts,
+including headers, before choosing a parse. These settings trade speed and
+memory for smaller output.
+
 `EncoderMode::Font` selects Brotli's font distance parameters; other modes
 currently share the generic encoder path.
 
@@ -117,8 +122,8 @@ cargo bench --bench encode
 The encode benchmark reports compressed sizes and throughput at qualities 1
 and 5. With `current-google-reference`, the decode benchmark also compares
 decoders on identical rust-brotli streams at qualities 5 and 11. These cases
-and the separate `corpus` encoder benchmark read files from a Google Brotli
-checkout at `google-brotli/`. The [benchmark workflow](.github/workflows/benchmark.yml)
+and the separate `corpus` encoder benchmark (qualities 5, 10 and 11) read
+files from a Google Brotli checkout at `google-brotli/`. The [benchmark workflow](.github/workflows/benchmark.yml)
 resolves the latest stable Google Brotli release once per run, then builds and
 links that commit with `current-google-reference`. The logs identify the Google
 and Rust reference versions and source revisions. On Linux,

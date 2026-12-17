@@ -1,29 +1,9 @@
-//! The H10 binary-tree hash chain used by the Zopfli qualities (10 and 11):
-//! an idiomatic port of upstream `hash_to_binary_tree_inc.h`.
-//!
-//! Each hash bucket holds a binary tree of window positions whose first 4
-//! bytes share a hash: the trees are sorted lexicographically by the
-//! sequence at each position and re-rooted at every stored position. The
-//! structure is also a max-heap on position (newer positions sit closer to
-//! the root), which bounds tree depth by the window and makes in-order match
-//! retrieval cheap: `find_all_matches` returns matches sorted by strictly
-//! increasing length and non-strictly increasing distance, exactly as
-//! upstream requires.
-//!
-//! Positions are absolute stream positions within one chunk; children are
-//! stored at `2 * (position & window_mask)` in `forest`, so the structure
-//! forgets entries older than the window automatically (upstream's
-//! "forgetful" chain). Streaming uses a fresh tree per 16 MiB chunk with
-//! chunk-relative positions (upstream stitches across blocks; brutli's
-//! uniform chunking keeps streaming byte-identical to one-shot instead).
-
-// Landed and tested ahead of its only consumer — the Zopfli shortest-path
-// parse, which wires this module to the quality 10/11 paths in the next
-// slice. This allowance goes away with that wiring.
-#![allow(dead_code)]
+//! Binary-tree match discovery for the high-quality parser. Each four-byte
+//! hash indexes a lexicographically ordered tree, with newer positions nearer
+//! its root. Child links wrap at the window size. Rebuild from the retained
+//! window at each metablock so compaction never invalidates live positions.
 
 use super::static_dictionary::DictionarySearch;
-use crate::dictionary::MAX_WORD_LENGTH;
 
 /// Upstream H10 parameters: BUCKET_BITS 17, MAX_TREE_SEARCH_DEPTH 64,
 /// MAX_TREE_COMP_LENGTH 128.
@@ -33,17 +13,12 @@ const MAX_TREE_SEARCH_DEPTH: usize = 64;
 const MAX_TREE_COMP_LENGTH: usize = 128;
 
 /// The longest sequence the tree compares (upstream `StoreLookahead`).
-const STORE_LOOKAHEAD: usize = MAX_TREE_COMP_LENGTH;
+pub(super) const STORE_LOOKAHEAD: usize = MAX_TREE_COMP_LENGTH;
 
 /// Upstream `kHashMul32`.
 const HASH_MULTIPLIER: u32 = 0x1e35_a7bd;
 
-/// Upstream `BROTLI_MAX_STATIC_DICTIONARY_MATCH_LEN`.
-const MAX_DICTIONARY_MATCH_LENGTH: usize = 37;
-
-/// Sentinel for a nonexistent tree node: `0 - window_mask` in upstream's
-/// position space, chosen so that `position - sentinel` always exceeds the
-/// backward limit for any in-window position.
+/// Outside the range of valid indices for a u32-sized input.
 const INVALID_POSITION: u32 = u32::MAX;
 
 /// A found backward reference (upstream `BackwardMatch`: distance and
@@ -58,7 +33,7 @@ pub(super) struct TreeMatch {
 }
 
 impl TreeMatch {
-    const fn lz77(distance: usize, length: usize) -> Self {
+    pub(super) const fn lz77(distance: usize, length: usize) -> Self {
         Self {
             distance,
             length,
@@ -94,24 +69,18 @@ pub(super) struct HashTree {
     forest: Box<[u32]>,
     window_mask: usize,
     dictionary: DictionarySearch,
-    /// A valid-but-unused root marker for freshly initialized buckets (see
-    /// [`INVALID_POSITION`]).
-    invalid_root: u32,
+    matches: Vec<TreeMatch>,
 }
 
 impl HashTree {
     pub(super) fn new(window_bits: u8) -> Self {
         let window_mask = (1_usize << window_bits) - 1;
-        // Roots start invalid: no position hashed yet. The root sentinel is
-        // distance `window_mask + 1` "behind zero" so any real position
-        // reads as out-of-window; store it as a wrapped u32.
-        let invalid_root = (0_u32).wrapping_sub(window_mask as u32);
         Self {
-            buckets: vec![invalid_root; BUCKET_COUNT],
+            buckets: vec![INVALID_POSITION; BUCKET_COUNT],
             forest: vec![0_u32; 2 * window_mask + 2].into_boxed_slice(),
             window_mask,
             dictionary: DictionarySearch::default(),
-            invalid_root,
+            matches: Vec::new(),
         }
     }
 
@@ -158,7 +127,7 @@ impl HashTree {
         let mut node_right = self.right_index(position);
         let mut best_len_left = 0_usize;
         let mut best_len_right = 0_usize;
-        let invalid = self.invalid_root;
+        let invalid = INVALID_POSITION;
 
         if should_reroot {
             self.buckets[key] = position as u32;
@@ -237,8 +206,11 @@ impl HashTree {
         max_backward: usize,
         max_distance: usize,
         short_match_max_backward: usize,
-    ) -> Vec<TreeMatch> {
-        let mut matches = Vec::new();
+    ) -> &[TreeMatch] {
+        // Reuse the discovery buffer at every position, including across
+        // calls to store_and_find, which also mutates the tree.
+        let mut matches = std::mem::take(&mut self.matches);
+        matches.clear();
         let mut best_len = 1_usize;
 
         // Short matches: scan backwards for 2..=3-byte matches close to the
@@ -295,7 +267,8 @@ impl HashTree {
             );
         }
 
-        matches
+        self.matches = matches;
+        &self.matches
     }
 
     /// Stores the hash at `position` without returning matches (upstream
@@ -349,7 +322,7 @@ impl HashTree {
 /// Matching bytes at two positions, capped at `limit`, 8-byte steps with a
 /// byte tail (upstream `FindMatchLengthWithLimit`; `match_finder` keeps a
 /// private copy for the q5 path).
-fn match_length(input: &[u8], a: usize, b: usize, limit: usize) -> usize {
+pub(super) fn match_length(input: &[u8], a: usize, b: usize, limit: usize) -> usize {
     let mut length = 0_usize;
     while length + 8 <= limit && a + length + 8 <= input.len() && b + length + 8 <= input.len() {
         let difference = u64::from_le_bytes(input[a + length..a + length + 8].try_into().unwrap())
@@ -367,11 +340,6 @@ fn match_length(input: &[u8], a: usize, b: usize, limit: usize) -> usize {
     }
     length
 }
-
-/// Longest word length usable by the dictionary ladder (module-private
-/// parity check with upstream `BROTLI_MAX_STATIC_DICTIONARY_MATCH_LEN`).
-const _: () = assert!(MAX_DICTIONARY_MATCH_LENGTH == 37);
-const _: () = assert!(MAX_WORD_LENGTH == 24);
 
 #[cfg(test)]
 mod tests {

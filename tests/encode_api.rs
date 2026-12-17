@@ -61,6 +61,41 @@ fn compression_accepts_all_quality_levels() {
 }
 
 #[test]
+fn high_quality_parsing_beats_greedy_on_mixed_text() {
+    let mut source = Vec::new();
+    for i in 0..300 {
+        source.extend_from_slice(
+            format!(
+                "The number of items in section {} is {}. See section {} for details.\n",
+                i % 59,
+                i % 37,
+                i % 41
+            )
+            .as_bytes(),
+        );
+    }
+    let greedy = compress(&source);
+    let q10 = brutli::compress_with_quality(&source, 10).unwrap();
+    let q11 = brutli::compress_with_quality(&source, 11).unwrap();
+    assert!(
+        q10.len() < greedy.len(),
+        "{} vs {}",
+        q10.len(),
+        greedy.len()
+    );
+    assert!(q11.len() <= q10.len());
+    for encoded in [q10, q11] {
+        let mut decoded = vec![0; source.len() + 1];
+        let info = brotli_decompressor::brotli_decode(&encoded, &mut decoded);
+        assert!(matches!(
+            info.result,
+            brotli_decompressor::BrotliResult::ResultSuccess
+        ));
+        assert_eq!(&decoded[..info.decoded_size], source);
+    }
+}
+
+#[test]
 fn font_mode_round_trips_with_match_distances() {
     // Font input that takes the greedy path: repeated glyphs far enough apart
     // to be encoded as backward references rather than a periodic block.

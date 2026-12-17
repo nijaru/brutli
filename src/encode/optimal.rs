@@ -1,0 +1,357 @@
+//! Bounded shortest-path parsing for qualities 10 and 11. Edges are complete
+//! Brotli commands, not isolated matches: an edge pays for the insert run,
+//! copy, and any explicit distance. Each endpoint keeps its cheapest path
+//! and that path's recent distances. This prunes alternatives with different
+//! caches, so the result is a candidate, not a guarantee of optimality.
+
+use super::EncoderConfig;
+use super::command::{ExplicitCommand, InsertCommand};
+use super::distance::{DistanceCode, RecentDistances};
+use super::hash_tree::{HashTree, STORE_LOOKAHEAD, TreeMatch, match_length};
+use super::match_finder::{MatchCommand, Parse};
+
+// Bound the predecessor graph independently of WBITS and the metablock size.
+const HORIZON: usize = 1 << 18;
+const BIT: i64 = 256;
+
+pub(super) struct Costs {
+    literals: Vec<i64>,
+    commands: Vec<i64>,
+    distances: Vec<i64>,
+}
+
+impl Costs {
+    pub(super) fn new(literals: &[usize], commands: &[usize], distances: &[usize]) -> Self {
+        // A previously unused symbol must still be reachable on the next pass.
+        fn prices(histogram: &[usize]) -> Vec<i64> {
+            let total = histogram.iter().sum::<usize>() as f64 + histogram.len() as f64 * 0.5;
+            histogram
+                .iter()
+                .map(|&n| ((total / (n as f64 + 0.5)).log2().max(1.0) * BIT as f64).round() as i64)
+                .collect()
+        }
+        Self {
+            literals: prices(literals),
+            commands: prices(commands),
+            distances: prices(distances),
+        }
+    }
+
+    fn tail(&self, length: usize) -> i64 {
+        if length == 0 {
+            return 0;
+        }
+        let cmd = InsertCommand::for_length(length);
+        self.commands[usize::from(cmd.symbol)] + BIT * i64::from(cmd.extra_bit_count())
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Node {
+    // Cost relative to encoding the prefix as literals. An insert advances
+    // both costs equally, so the best starting points survive long gaps.
+    cost: i64,
+    previous: u32,
+    distance: u32,
+    distance_code: u32,
+    length: u32,
+    length_code: u32,
+    recent: [u32; 4],
+}
+
+impl Node {
+    const EMPTY: Self = Self {
+        cost: i64::MAX,
+        previous: 0,
+        distance: 0,
+        distance_code: 0,
+        length: 0,
+        length_code: 0,
+        recent: [0; 4],
+    };
+}
+
+struct Search<'a> {
+    config: EncoderConfig,
+    costs: &'a Costs,
+    nodes: Vec<Node>,
+    literal_cost: Vec<i64>,
+}
+
+impl Search<'_> {
+    fn reset(&mut self, bytes: &[u8], recent: [usize; 4]) {
+        self.nodes.clear();
+        self.nodes.resize(bytes.len() + 1, Node::EMPTY);
+        self.nodes[0] = Node {
+            cost: 0,
+            recent: recent.map(|d| d as u32),
+            ..Node::EMPTY
+        };
+        self.literal_cost.clear();
+        let mut cumulative = 0;
+        self.literal_cost.push(0);
+        for &byte in bytes {
+            cumulative += self.costs.literals[usize::from(byte)];
+            self.literal_cost.push(cumulative);
+        }
+    }
+
+    fn consider(
+        &mut self,
+        start: usize,
+        insert: usize,
+        pos: usize,
+        candidate: TreeMatch,
+        code: usize,
+    ) {
+        let end = pos + candidate.length;
+        let copy_code = candidate.effective_length_code();
+        let command = ExplicitCommand::for_insert_and_copy_code(insert, copy_code, code == 0);
+        let mut cost = self.nodes[start].cost
+            + self.costs.commands[usize::from(command.symbol)]
+            + BIT * i64::from(command.extra_bit_count())
+            - (self.literal_cost[end] - self.literal_cost[pos]);
+        if command.requires_distance() {
+            let dist = DistanceCode::for_code(
+                code,
+                self.config.direct_distance_codes(),
+                self.config.distance_postfix_bits(),
+            );
+            cost += self.costs.distances[usize::from(dist.symbol)]
+                + BIT * i64::from(dist.extra_bit_count());
+        }
+        if cost >= self.nodes[end].cost {
+            return;
+        }
+        let mut recent = self.nodes[start].recent;
+        if code != 0 && candidate.length_code == 0 {
+            recent.copy_within(..3, 1);
+            recent[0] = candidate.distance as u32;
+        }
+        self.nodes[end] = Node {
+            cost,
+            previous: start as u32,
+            distance: candidate.distance as u32,
+            distance_code: code as u32,
+            length: candidate.length as u32,
+            length_code: copy_code as u32,
+            recent,
+        };
+    }
+
+    fn trace(&self, result: &mut Parse, base: usize) -> [usize; 4] {
+        let length = self.nodes.len() - 1;
+        let pending = base - result.tail_start;
+        let mut end = self
+            .nodes
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| n.cost != i64::MAX)
+            .min_by_key(|&(i, n)| {
+                n.cost
+                    + self
+                        .costs
+                        .tail(length - i + if i == 0 { pending } else { 0 })
+            })
+            .unwrap()
+            .0;
+        let first = result.commands.len();
+        let tail_start = if end == 0 {
+            result.tail_start
+        } else {
+            base + end
+        };
+        let recent = self.nodes[end].recent.map(|d| d as usize);
+        while end != 0 {
+            let node = self.nodes[end];
+            let from = node.previous as usize;
+            let insert_start = if from == 0 {
+                result.tail_start
+            } else {
+                base + from
+            };
+            let copy_length = node.length as usize;
+            let position = base + end - copy_length;
+            let distance = node.distance as usize;
+            result.commands.push(MatchCommand {
+                insert_start,
+                insert_length: position - insert_start,
+                copy_length,
+                copy_length_code: node.length_code as usize,
+                distance,
+                distance_code: node.distance_code as usize,
+            });
+            end = from;
+        }
+        result.commands[first..].reverse();
+        result.tail_start = tail_start;
+        recent
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Pass {
+    Initial,
+    Refine,
+}
+
+pub(super) fn parse(
+    input: &[u8],
+    start: usize,
+    config: EncoderConfig,
+    initial: [usize; 4],
+    costs: &Costs,
+    pass: Pass,
+) -> (Parse, [usize; 4]) {
+    let window = config.max_backward_distance();
+    let tree_bits = config
+        .window_bits()
+        .min(input.len().next_power_of_two().ilog2() as u8);
+    let mut tree = HashTree::new(tree_bits);
+    let store_end = input.len().saturating_sub(STORE_LOOKAHEAD - 1);
+    tree.store_range(
+        input,
+        start.saturating_sub(window),
+        start.min(store_end),
+        window,
+    );
+    let mut result = Parse {
+        commands: Vec::new(),
+        tail_start: start,
+    };
+    let mut recent = initial;
+    let mut search = Search {
+        config,
+        costs,
+        nodes: Vec::new(),
+        literal_cost: Vec::new(),
+    };
+    let (width, short_scan) = match pass {
+        Pass::Initial => (2, 16),
+        Pass::Refine => (6, 64),
+    };
+    let mut frontier = Vec::with_capacity(width + 1);
+
+    for base in (start..input.len()).step_by(HORIZON) {
+        let length = (input.len() - base).min(HORIZON);
+        search.reset(&input[base..base + length], recent);
+        let pending = base - result.tail_start;
+        frontier.clear();
+        let mut pos = 0;
+        while pos + 2 <= length {
+            let cost = search.nodes[pos].cost;
+            if cost != i64::MAX {
+                let index = frontier.partition_point(|&i: &usize| search.nodes[i].cost < cost);
+                if index < width {
+                    frontier.insert(index, pos);
+                    frontier.truncate(width);
+                }
+            }
+            let absolute = base + pos;
+            let backward = absolute.min(window);
+            let limit = length - pos;
+            let matches = tree.find_all_matches(
+                input,
+                absolute,
+                limit,
+                backward,
+                config.max_distance(),
+                short_scan,
+            );
+            for &from in &frontier {
+                let insert = pos - from + if from == 0 { pending } else { 0 };
+                let mut cache = RecentDistances::default();
+                cache.restore(search.nodes[from].recent.map(|d| d as usize));
+                // Short codes can make a closer, shorter match cheaper than
+                // any of the length records returned by the binary tree.
+                for distance in cache.values().into_iter().take(width.min(4)) {
+                    if distance > backward || input[absolute - distance] != input[absolute] {
+                        continue;
+                    }
+                    let len = match_length(input, absolute - distance, absolute, limit.min(128));
+                    if len >= 2 {
+                        search.consider(
+                            from,
+                            insert,
+                            pos,
+                            TreeMatch::lz77(distance, len),
+                            cache.compute_code(distance, backward),
+                        );
+                    }
+                }
+                let mut min_length = 2;
+                for &m in matches {
+                    let code = cache.compute_code(m.distance, backward);
+                    // Only LZ copies can stop early. A dictionary transform
+                    // must emit the full transformed word, even at the tail.
+                    if m.length_code == 0 && m.length <= 64 {
+                        for len in min_length..m.length {
+                            search.consider(
+                                from,
+                                insert,
+                                pos,
+                                TreeMatch::lz77(m.distance, len),
+                                code,
+                            );
+                        }
+                    }
+                    search.consider(from, insert, pos, m, code);
+                    min_length = m.length + 1;
+                }
+            }
+            // Avoid quadratic comparisons inside long periodic runs.
+            let advance = matches
+                .last()
+                .map_or(1, |m| if m.length >= 128 { m.length } else { 1 });
+            if advance > 1 {
+                tree.store_range(
+                    input,
+                    absolute + 1,
+                    (absolute + advance).min(store_end),
+                    window,
+                );
+            }
+            pos += advance;
+        }
+
+        recent = search.trace(&mut result, base);
+    }
+    (result, recent)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pending_literals_and_recent_distances_cross_search_horizons() {
+        let config = EncoderConfig::new(10, 11, crate::EncoderMode::Generic).unwrap();
+        let costs = Costs::new(&[1; 256], &[1; 704], &[1; 64]);
+        let mut input = vec![b'x'; HORIZON - 3];
+        input.extend_from_slice(b"abcxyzxyzxyzxyzxyzxyzxyzxyzxyz");
+        let initial = RecentDistances::default().values();
+        let (parse, ring) = parse(&input, 0, config, initial, &costs, Pass::Refine);
+        let mut cache = RecentDistances::default();
+        let mut end = 0;
+        for cmd in &parse.commands {
+            assert_eq!(cmd.insert_start, end);
+            let pos = end + cmd.insert_length;
+            let limit = pos.min(config.max_backward_distance());
+            assert!(cmd.distance <= limit);
+            assert_eq!(cmd.distance_code, cache.compute_code(cmd.distance, limit));
+            if cmd.distance_code != 0 {
+                cache.push(cmd.distance);
+            }
+            end = pos + cmd.copy_length;
+            assert_eq!(
+                &input[pos..end],
+                &input[pos - cmd.distance..end - cmd.distance]
+            );
+        }
+        assert!(parse.commands.iter().any(
+            |cmd| cmd.insert_start < HORIZON && cmd.insert_start + cmd.insert_length >= HORIZON
+        ));
+        assert_eq!(parse.tail_start, end);
+        assert_eq!(ring, cache.values());
+    }
+}

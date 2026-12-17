@@ -9,8 +9,9 @@ use crate::decode::context::LiteralContextMode;
 
 use super::bit_writer::BitWriter;
 use super::command::{ExplicitCommand, InsertCommand};
-use super::distance::{DistanceCode, alphabet_size};
+use super::distance::{DistanceCode, RecentDistances, alphabet_size};
 use super::match_finder::{MatchCommand, MatchFinder, create_backward_references};
+use super::optimal;
 use super::prefix_code::PrefixEncoding;
 use super::{
     COMMAND_ALPHABET_SIZE, EncoderConfig, LITERAL_ALPHABET_SIZE, MAX_META_BLOCK_SIZE,
@@ -368,6 +369,64 @@ impl EncodingBundle {
         Some(())
     }
 
+    /// Price the next parse from actual symbols, but choose the winner by
+    /// serialization, including tree headers, context maps and block splits.
+    /// Only the selected parse may advance the stream's distance cache.
+    fn refine(
+        self,
+        input: &[u8],
+        start: usize,
+        initial: [usize; 4],
+        is_last: bool,
+        prefix_bits: usize,
+    ) -> (Self, Option<[usize; 4]>) {
+        let config = self.config;
+        let passes: &[_] = match config.quality() {
+            10 => &[optimal::Pass::Initial],
+            11 => &[optimal::Pass::Initial, optimal::Pass::Refine],
+            _ => return (self, None),
+        };
+        let size = |bundle: &Self| {
+            let mut writer = BitWriter::default();
+            bundle.write_best(
+                &mut writer,
+                input,
+                is_last,
+                input.len() - start,
+                prefix_bits,
+            );
+            writer.bit_len()
+        };
+        let prices = |bundle: &Self| {
+            optimal::Costs::new(
+                &bundle.literal_frequencies,
+                &bundle.command_frequencies,
+                &bundle.distance_frequencies,
+            )
+        };
+        let mut best = self;
+        let mut bits = size(&best);
+        let mut distances = None;
+        for &pass in passes {
+            let (parse, ring) = optimal::parse(input, start, config, initial, &prices(&best), pass);
+            if parse.commands.is_empty() {
+                break;
+            }
+            let Some(candidate) =
+                build_bundle(input, start, config, &parse.commands, parse.tail_start)
+            else {
+                break;
+            };
+            let candidate_bits = size(&candidate);
+            if candidate_bits < bits {
+                best = candidate;
+                bits = candidate_bits;
+                distances = Some(ring);
+            }
+        }
+        (best, distances)
+    }
+
     /// Serializes the smaller of the two compressed forms into `writer`.
     /// `prefix_bits` is the bit length of the stream header the caller already
     /// wrote; both candidates are compared as whole-stream byte sizes so the
@@ -410,6 +469,13 @@ pub(super) fn try_compress(input: &[u8], config: EncoderConfig) -> Option<Vec<u8
     }
 
     let bundle = build_bundle(input, 0, config, &parse.commands, parse.tail_start)?;
+    let (bundle, _) = bundle.refine(
+        input,
+        0,
+        RecentDistances::default().values(),
+        true,
+        window_header_bits(config.window_bits()),
+    );
 
     #[cfg(test)]
     {
@@ -462,9 +528,13 @@ pub(super) fn emit_chunk(
             parse.tail_start,
         )
     {
+        let (bundle, ring) = bundle.refine(&window[..chunk_end], chunk_start, snapshot, is_last, 0);
         let start = writer.checkpoint();
         bundle.write_best(writer, &window[..chunk_end], is_last, length, 0);
         if writer.bits_since(&start) < stored_chunk_bits(length) {
+            if let Some(ring) = ring {
+                finder.restore_distances(ring);
+            }
             return chunk_end;
         }
         writer.rewind(start);
@@ -728,6 +798,51 @@ mod tests {
 
     fn default_config() -> EncoderConfig {
         EncoderConfig::new(DEFAULT_WINDOW_BITS, 5, crate::EncoderMode::Generic).unwrap()
+    }
+
+    #[test]
+    fn refined_metablocks_share_only_the_selected_distance_cache() {
+        use super::{BitWriter, MatchFinder, emit_chunk, write_window_bits};
+        let mut source = Vec::new();
+        for i in 0..400 {
+            source.extend_from_slice(
+                format!(
+                    "record {}: accounting for information and development in region {}.\n",
+                    i % 71,
+                    i % 13
+                )
+                .as_bytes(),
+            );
+        }
+        let config = EncoderConfig::new(10, 11, crate::EncoderMode::Font).unwrap();
+        let mut finder = MatchFinder::new(
+            config.max_backward_distance(),
+            config.max_distance(),
+            config.search_depth(),
+            config.max_lazy_delays(),
+        );
+        let mut writer = BitWriter::default();
+        write_window_bits(&mut writer, config.window_bits());
+        let mut start = 0;
+        for end in [4021, 9735, 16212, source.len()] {
+            start = emit_chunk(
+                &source[..end],
+                start,
+                &mut finder,
+                &mut writer,
+                config,
+                end == source.len(),
+            );
+            assert_eq!(start, end);
+        }
+        let encoded = writer.finish();
+        let mut decoded = vec![0; source.len() + 1];
+        let info = brotli_decompressor::brotli_decode(&encoded, &mut decoded);
+        assert!(matches!(
+            info.result,
+            brotli_decompressor::BrotliResult::ResultSuccess
+        ));
+        assert_eq!(&decoded[..info.decoded_size], source);
     }
 
     #[test]
