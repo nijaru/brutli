@@ -11,7 +11,11 @@ struct Case {
 
 impl Case {
     fn new(source: Vec<u8>) -> Self {
-        let mut encoder = brotli::CompressorReader::new(source.as_slice(), 4096, 5, 22);
+        Self::with_quality(source, 5)
+    }
+
+    fn with_quality(source: Vec<u8>, quality: u32) -> Self {
+        let mut encoder = brotli::CompressorReader::new(source.as_slice(), 4096, quality, 22);
         let mut compressed = Vec::new();
         encoder.read_to_end(&mut compressed).unwrap();
 
@@ -346,3 +350,32 @@ macro_rules! decode_benches {
 decode_benches!(text, TEXT);
 decode_benches!(repetitive, REPETITIVE);
 decode_benches!(binary, BINARY);
+
+#[cfg(feature = "current-google-reference")]
+mod corpus {
+    use super::*;
+
+    macro_rules! corpus_case {
+        ($name:ident, $file:literal, $quality:literal) => {
+            mod $name {
+                use super::*;
+                static CASE: LazyLock<Case> = LazyLock::new(|| {
+                    let mut source =
+                        std::fs::read(concat!("google-brotli/tests/testdata/", $file)).unwrap();
+                    source.truncate(512 * 1024);
+                    Case::with_quality(source, $quality)
+                });
+                decode_benches!(decode, CASE);
+            }
+        };
+    }
+
+    corpus_case!(alice_q5, "alice29.txt", 5);
+    corpus_case!(alice_q11, "alice29.txt", 11);
+    corpus_case!(lcet_q5, "lcet10.txt", 5);
+    corpus_case!(lcet_q11, "lcet10.txt", 11);
+    corpus_case!(poetry_q5, "plrabn12.txt", 5);
+    corpus_case!(poetry_q11, "plrabn12.txt", 11);
+    corpus_case!(binast_q5, "bb.binast", 5);
+    corpus_case!(binast_q11, "bb.binast", 11);
+}
