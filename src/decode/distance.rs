@@ -66,13 +66,8 @@ impl RecentDistances {
     }
 }
 
-#[derive(Debug)]
-pub(super) struct DistanceDecoder {
-    state: State,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum State {
+#[derive(Debug, Clone, Copy)]
+pub(super) enum DistanceDecoder {
     Resolved(Distance),
     Extra {
         bits: u8,
@@ -81,7 +76,6 @@ enum State {
         hcode: u16,
         lcode: u16,
     },
-    Done,
 }
 
 impl DistanceDecoder {
@@ -97,12 +91,12 @@ impl DistanceDecoder {
         }
 
         let state = if symbol < SHORT_CODE_COUNT {
-            State::Resolved(Distance {
+            Self::Resolved(Distance {
                 value: recent.resolve_short(symbol)?,
                 should_push: symbol != 0,
             })
         } else if symbol < SHORT_CODE_COUNT + direct_codes {
-            State::Resolved(Distance {
+            Self::Resolved(Distance {
                 value: usize::from(symbol - SHORT_CODE_COUNT + 1),
                 should_push: true,
             })
@@ -113,7 +107,7 @@ impl DistanceDecoder {
             let lcode = code & postfix_mask;
             let bits = 1 + (code >> (postfix_bits + 1));
             debug_assert!(bits <= MAX_DISTANCE_BITS);
-            State::Extra {
+            Self::Extra {
                 bits: bits as u8,
                 postfix_bits,
                 direct_codes,
@@ -122,21 +116,18 @@ impl DistanceDecoder {
             }
         };
 
-        Ok(Self { state })
+        Ok(state)
     }
 
     pub(super) fn decode(
-        &mut self,
+        self,
         reader: &mut BitReader,
         input: &[u8],
         cursor: &mut usize,
     ) -> Option<Distance> {
-        match self.state {
-            State::Resolved(distance) => {
-                self.state = State::Done;
-                Some(distance)
-            }
-            State::Extra {
+        match self {
+            Self::Resolved(distance) => Some(distance),
+            Self::Extra {
                 bits,
                 postfix_bits,
                 direct_codes,
@@ -149,13 +140,11 @@ impl DistanceDecoder {
                     + usize::from(lcode)
                     + usize::from(direct_codes)
                     + 1;
-                self.state = State::Done;
                 Some(Distance {
                     value,
                     should_push: true,
                 })
             }
-            State::Done => unreachable!("distance decoded more than once"),
         }
     }
 }
@@ -209,7 +198,7 @@ mod tests {
         let mut cursor = 0;
 
         for (symbol, expected) in [(16, 1), (17, 2), (18, 3), (19, 4)] {
-            let mut decoder = DistanceDecoder::new(symbol, 0, 4, &recent).unwrap();
+            let decoder = DistanceDecoder::new(symbol, 0, 4, &recent).unwrap();
             let distance = decoder.decode(&mut reader, &[], &mut cursor).unwrap();
             assert_eq!(distance.value, expected);
             assert!(distance.should_push);
@@ -219,7 +208,7 @@ mod tests {
     #[test]
     fn decodes_postfix_distance_extra_bits() {
         let recent = RecentDistances::default();
-        let mut decoder = DistanceDecoder::new(28, 2, 12, &recent).unwrap();
+        let decoder = DistanceDecoder::new(28, 2, 12, &recent).unwrap();
         let mut reader = BitReader::default();
         let mut cursor = 0;
 
@@ -231,7 +220,7 @@ mod tests {
     #[test]
     fn symbol_zero_reuses_without_requesting_push() {
         let recent = RecentDistances::default();
-        let mut decoder = DistanceDecoder::new(0, 0, 0, &recent).unwrap();
+        let decoder = DistanceDecoder::new(0, 0, 0, &recent).unwrap();
         let mut reader = BitReader::default();
         let mut cursor = 0;
         let distance = decoder.decode(&mut reader, &[], &mut cursor).unwrap();

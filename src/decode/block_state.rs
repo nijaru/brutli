@@ -72,8 +72,7 @@ impl BlockState {
         *remaining -= count;
     }
 
-    #[cfg(test)]
-    fn remaining(&self) -> Option<usize> {
+    pub(super) fn remaining(&self) -> Option<usize> {
         self.remaining
     }
 }

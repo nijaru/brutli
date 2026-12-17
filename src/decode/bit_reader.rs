@@ -33,6 +33,7 @@ impl BitReader {
     /// `cursor` is advanced for each input byte transferred into the internal
     /// staging buffer. If the input ends before `count` bits are available,
     /// the consumed bytes remain buffered and `None` is returned.
+    #[inline]
     pub(super) fn read_bits(
         &mut self,
         input: &[u8],

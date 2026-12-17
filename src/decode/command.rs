@@ -2,14 +2,14 @@ use super::bit_reader::BitReader;
 
 const COMMAND_SYMBOL_COUNT: u16 = 704;
 
-const INSERT_BASE: [usize; 24] = [
+const INSERT_BASE: [u16; 24] = [
     0, 1, 2, 3, 4, 5, 6, 8, 10, 14, 18, 26, 34, 50, 66, 98, 130, 194, 322, 578, 1090, 2114, 6210,
     22594,
 ];
 const INSERT_EXTRA_BITS: [u8; 24] = [
     0, 0, 0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 7, 8, 9, 10, 12, 14, 24,
 ];
-const COPY_BASE: [usize; 24] = [
+const COPY_BASE: [u16; 24] = [
     2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 14, 18, 22, 30, 38, 54, 70, 102, 134, 198, 326, 582, 1094, 2118,
 ];
 const COPY_EXTRA_BITS: [u8; 24] = [
@@ -20,84 +20,55 @@ const COPY_EXTRA_BITS: [u8; 24] = [
 pub(super) struct Command {
     pub(super) insert_length: usize,
     pub(super) copy_length: usize,
-    pub(super) distance_context: u8,
     pub(super) implicit_distance_zero: bool,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct CommandDecoder {
-    spec: CommandSpec,
-    state: State,
-    insert_length: usize,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum State {
-    Insert,
-    Copy,
-    Done,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct CommandSpec {
-    insert_base: usize,
+    insert_base: u16,
     insert_extra_bits: u8,
-    copy_base: usize,
+    copy_base: u16,
     copy_extra_bits: u8,
     implicit_distance_zero: bool,
 }
 
+static COMMANDS: [CommandDecoder; COMMAND_SYMBOL_COUNT as usize] = {
+    let mut table = [CommandDecoder::from_symbol(0); COMMAND_SYMBOL_COUNT as usize];
+    let mut i = 0;
+    while i < table.len() {
+        table[i] = CommandDecoder::from_symbol(i as u16);
+        i += 1;
+    }
+    table
+};
+
 impl CommandDecoder {
     pub(super) fn new(symbol: u16) -> Self {
-        Self {
-            spec: CommandSpec::from_symbol(symbol),
-            state: State::Insert,
-            insert_length: 0,
-        }
+        COMMANDS[usize::from(symbol)]
     }
 
+    /// Both extras fit in 48 bits. The reservoir retains incomplete fields
+    /// across input slices, including a split between insert and copy.
+    #[inline]
     pub(super) fn decode(
-        &mut self,
+        self,
         reader: &mut BitReader,
         input: &[u8],
         cursor: &mut usize,
     ) -> Option<Command> {
-        loop {
-            match self.state {
-                State::Insert => {
-                    let extra = if self.spec.insert_extra_bits == 0 {
-                        0
-                    } else {
-                        reader.read_bits(input, cursor, u32::from(self.spec.insert_extra_bits))?
-                            as usize
-                    };
-                    self.insert_length = self.spec.insert_base + extra;
-                    self.state = State::Copy;
-                }
-                State::Copy => {
-                    let extra = if self.spec.copy_extra_bits == 0 {
-                        0
-                    } else {
-                        reader.read_bits(input, cursor, u32::from(self.spec.copy_extra_bits))?
-                            as usize
-                    };
-                    let copy_length = self.spec.copy_base + extra;
-                    self.state = State::Done;
-                    return Some(Command {
-                        insert_length: self.insert_length,
-                        copy_length,
-                        distance_context: distance_context(copy_length),
-                        implicit_distance_zero: self.spec.implicit_distance_zero,
-                    });
-                }
-                State::Done => unreachable!("command lengths decoded more than once"),
-            }
-        }
+        let count = self.insert_extra_bits + self.copy_extra_bits;
+        let extra = reader.read_bits(input, cursor, u32::from(count))?;
+        let insert = extra & ((1 << self.insert_extra_bits) - 1);
+        let copy = extra >> self.insert_extra_bits;
+        let copy_length = usize::from(self.copy_base) + copy as usize;
+        Some(Command {
+            insert_length: usize::from(self.insert_base) + insert as usize,
+            copy_length,
+            implicit_distance_zero: self.implicit_distance_zero,
+        })
     }
-}
 
-impl CommandSpec {
-    fn from_symbol(symbol: u16) -> Self {
+    const fn from_symbol(symbol: u16) -> Self {
         assert!(symbol < COMMAND_SYMBOL_COUNT);
 
         let range = symbol >> 6;
@@ -115,8 +86,8 @@ impl CommandSpec {
             10 => (16, 16, false),
             _ => unreachable!(),
         };
-        let insert_code = insert_group + usize::from((symbol >> 3) & 7);
-        let copy_code = copy_group + usize::from(symbol & 7);
+        let insert_code = insert_group + ((symbol >> 3) & 7) as usize;
+        let copy_code = copy_group + (symbol & 7) as usize;
 
         Self {
             insert_base: INSERT_BASE[insert_code],
@@ -128,7 +99,7 @@ impl CommandSpec {
     }
 }
 
-fn distance_context(copy_length: usize) -> u8 {
+pub(super) fn distance_context(copy_length: usize) -> u8 {
     match copy_length {
         2 => 0,
         3 => 1,
@@ -139,7 +110,7 @@ fn distance_context(copy_length: usize) -> u8 {
 
 #[cfg(test)]
 mod tests {
-    use super::{CommandDecoder, CommandSpec, distance_context};
+    use super::{CommandDecoder, distance_context};
     use crate::decode::bit_reader::BitReader;
 
     #[derive(Default)]
@@ -180,7 +151,7 @@ mod tests {
         ];
 
         for (symbol, insert_base, copy_base, implicit) in cases {
-            let spec = CommandSpec::from_symbol(symbol);
+            let spec = CommandDecoder::new(symbol);
             assert_eq!(spec.insert_base, insert_base, "symbol {symbol}");
             assert_eq!(spec.copy_base, copy_base, "symbol {symbol}");
             assert_eq!(spec.implicit_distance_zero, implicit, "symbol {symbol}");
@@ -194,14 +165,13 @@ mod tests {
         bits.push(9, 5); // copy code 16: 70 + 9
         let input = bits.into_bytes();
 
-        let mut decoder = CommandDecoder::new(640);
+        let decoder = CommandDecoder::new(640);
         let mut reader = BitReader::default();
         let mut cursor = 0;
         let command = decoder.decode(&mut reader, &input, &mut cursor).unwrap();
 
         assert_eq!(command.insert_length, 147);
         assert_eq!(command.copy_length, 79);
-        assert_eq!(command.distance_context, 3);
         assert!(!command.implicit_distance_zero);
     }
 
@@ -212,7 +182,7 @@ mod tests {
         bits.push(0x1f, 5);
         let input = bits.into_bytes();
 
-        let mut decoder = CommandDecoder::new(640);
+        let decoder = CommandDecoder::new(640);
         let mut reader = BitReader::default();
         let mut first_cursor = 0;
         assert!(
@@ -240,8 +210,24 @@ mod tests {
     }
 
     #[test]
+    fn full_width_extras_resume_one_byte_at_a_time() {
+        let decoder = CommandDecoder::new(703);
+        let mut reader = BitReader::default();
+        for byte in [1, 2, 3, 4, 5] {
+            let mut cursor = 0;
+            assert_eq!(decoder.decode(&mut reader, &[byte], &mut cursor), None);
+            assert_eq!(cursor, 1);
+        }
+        let mut cursor = 0;
+        let command = decoder.decode(&mut reader, &[6, 7], &mut cursor).unwrap();
+        assert_eq!(cursor, 1);
+        assert_eq!(command.insert_length, 22594 + 0x030201);
+        assert_eq!(command.copy_length, 2118 + 0x060504);
+    }
+
+    #[test]
     fn largest_command_codes_stay_in_usize_range() {
-        let spec = CommandSpec::from_symbol(703);
+        let spec = CommandDecoder::new(703);
         assert_eq!(spec.insert_base, 22594);
         assert_eq!(spec.insert_extra_bits, 24);
         assert_eq!(spec.copy_base, 2118);

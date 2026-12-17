@@ -1,6 +1,6 @@
 use super::bit_reader::BitReader;
 use super::block_state::BlockState;
-use super::command::CommandDecoder;
+use super::command::{CommandDecoder, distance_context};
 use super::compressed_header::CompressedHeader;
 use super::compressed_trees::CompressedTrees;
 use super::context::LiteralContextMode;
@@ -54,8 +54,6 @@ pub(super) struct CompressedBlock {
     literal_blocks: BlockState,
     command_blocks: BlockState,
     distance_blocks: BlockState,
-    command_decoder: Option<CommandDecoder>,
-    distance_decoder: Option<DistanceDecoder>,
     dictionary_output: Option<DictionaryOutput>,
     remaining: usize,
     phase: Phase,
@@ -69,8 +67,7 @@ struct DictionaryOutput {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Phase {
-    Command,
-    CommandExtra,
+    Command(Option<CommandDecoder>),
     Literals {
         remaining: usize,
         copy_length: usize,
@@ -78,9 +75,7 @@ enum Phase {
     },
     Distance {
         copy_length: usize,
-    },
-    DistanceExtra {
-        copy_length: usize,
+        symbol: Option<u16>,
     },
     Copy {
         remaining: usize,
@@ -98,11 +93,9 @@ impl CompressedBlock {
             distance_blocks: BlockState::new(&header.distance_partition),
             header,
             trees,
-            command_decoder: None,
-            distance_decoder: None,
             dictionary_output: None,
             remaining: length,
-            phase: Phase::Command,
+            phase: Phase::Command(None),
         }
     }
 
@@ -119,38 +112,35 @@ impl CompressedBlock {
 
         loop {
             match self.phase {
-                Phase::Command => {
-                    if self.remaining == 0 {
-                        self.phase = Phase::Done;
-                        continue;
-                    }
+                Phase::Command(pending) => {
+                    let decoder = if let Some(decoder) = pending {
+                        decoder
+                    } else {
+                        if self.remaining == 0 {
+                            self.phase = Phase::Done;
+                            continue;
+                        }
 
-                    let Some(block_type) = self.command_blocks.current(
-                        &self.header.command_partition,
-                        reader,
-                        input,
-                        input_cursor,
-                    ) else {
-                        return Ok(progress(output_cursor, CompressedStatus::NeedInput));
+                        let Some(block_type) = self.command_blocks.current(
+                            &self.header.command_partition,
+                            reader,
+                            input,
+                            input_cursor,
+                        ) else {
+                            return Ok(progress(output_cursor, CompressedStatus::NeedInput));
+                        };
+                        let tree = &self.trees.command[usize::from(block_type)];
+                        let Some(symbol) = tree.decode(reader, input, input_cursor) else {
+                            return Ok(progress(output_cursor, CompressedStatus::NeedInput));
+                        };
+                        self.command_blocks
+                            .consume(&self.header.command_partition, 1);
+                        CommandDecoder::new(symbol)
                     };
-                    let tree = &self.trees.command[usize::from(block_type)];
-                    let Some(symbol) = tree.decode(reader, input, input_cursor) else {
-                        return Ok(progress(output_cursor, CompressedStatus::NeedInput));
-                    };
-                    self.command_blocks
-                        .consume(&self.header.command_partition, 1);
-                    self.command_decoder = Some(CommandDecoder::new(symbol));
-                    self.phase = Phase::CommandExtra;
-                }
-                Phase::CommandExtra => {
-                    let decoder = self
-                        .command_decoder
-                        .as_mut()
-                        .expect("command decoder is initialized after its symbol");
                     let Some(command) = decoder.decode(reader, input, input_cursor) else {
+                        self.phase = Phase::Command(Some(decoder));
                         return Ok(progress(output_cursor, CompressedStatus::NeedInput));
                     };
-                    self.command_decoder = None;
                     if command.insert_length > self.remaining {
                         return Err(CompressedBlockError::MetaBlockOverflow);
                     }
@@ -173,7 +163,10 @@ impl CompressedBlock {
                         if implicit_distance_zero {
                             self.begin_copy(copy_length, recent_distances.last(), history)?;
                         } else {
-                            self.phase = Phase::Distance { copy_length };
+                            self.phase = Phase::Distance {
+                                copy_length,
+                                symbol: None,
+                            };
                         }
                         continue;
                     }
@@ -190,66 +183,82 @@ impl CompressedBlock {
                     ) else {
                         return Ok(progress(output_cursor, CompressedStatus::NeedInput));
                     };
-                    let mode = LiteralContextMode::from_bits(
-                        self.header.literal_context_modes[usize::from(block_type)],
-                    );
-                    let (previous, second_previous) = history.previous_bytes();
-                    let context = mode.id(previous, second_previous);
-                    let map_index = usize::from(block_type) * 64 + usize::from(context);
-                    let tree_index = usize::from(self.header.literal_context_map[map_index]);
-                    let tree = &self.trees.literal[tree_index];
-                    let Some(literal) = tree.decode(reader, input, input_cursor) else {
-                        return Ok(progress(output_cursor, CompressedStatus::NeedInput));
-                    };
-
-                    let literal = literal as u8;
-                    output[output_cursor] = literal;
-                    output_cursor += 1;
-                    history.push(literal);
-                    self.literal_blocks
-                        .consume(&self.header.literal_partition, 1);
-                    self.remaining -= 1;
+                    let partition = &self.header.literal_partition;
+                    let count = remaining
+                        .min(output.len() - output_cursor)
+                        .min(self.literal_blocks.remaining().unwrap_or(usize::MAX));
+                    let block = usize::from(block_type);
+                    let mode =
+                        LiteralContextMode::from_bits(self.header.literal_context_modes[block]);
+                    let trees = &self.trees.literal;
+                    let start = output_cursor;
+                    for byte in &mut output[start..start + count] {
+                        let tree = if trees.len() == 1 {
+                            &trees[0]
+                        } else {
+                            let (prev, prev2) = history.previous_bytes();
+                            let context = usize::from(mode.id(prev, prev2));
+                            let index = self.header.literal_context_map[block * 64 + context];
+                            &trees[usize::from(index)]
+                        };
+                        let Some(literal) = tree.decode(reader, input, input_cursor) else {
+                            break;
+                        };
+                        *byte = literal as u8;
+                        history.push(*byte);
+                        output_cursor += 1;
+                    }
+                    let produced = output_cursor - start;
+                    self.literal_blocks.consume(partition, produced);
+                    self.remaining -= produced;
                     self.phase = Phase::Literals {
-                        remaining: remaining - 1,
+                        remaining: remaining - produced,
                         copy_length,
                         implicit_distance_zero,
                     };
+                    if produced < count {
+                        return Ok(progress(output_cursor, CompressedStatus::NeedInput));
+                    }
                 }
-                Phase::Distance { copy_length } => {
-                    let Some(block_type) = self.distance_blocks.current(
-                        &self.header.distance_partition,
-                        reader,
-                        input,
-                        input_cursor,
-                    ) else {
-                        return Ok(progress(output_cursor, CompressedStatus::NeedInput));
+                Phase::Distance {
+                    copy_length,
+                    symbol,
+                } => {
+                    let symbol = if let Some(symbol) = symbol {
+                        symbol
+                    } else {
+                        let Some(block_type) = self.distance_blocks.current(
+                            &self.header.distance_partition,
+                            reader,
+                            input,
+                            input_cursor,
+                        ) else {
+                            return Ok(progress(output_cursor, CompressedStatus::NeedInput));
+                        };
+                        let context = distance_context(copy_length);
+                        let map_index = usize::from(block_type) * 4 + usize::from(context);
+                        let tree_index = usize::from(self.header.distance_context_map[map_index]);
+                        let tree = &self.trees.distance[tree_index];
+                        let Some(symbol) = tree.decode(reader, input, input_cursor) else {
+                            return Ok(progress(output_cursor, CompressedStatus::NeedInput));
+                        };
+                        self.distance_blocks
+                            .consume(&self.header.distance_partition, 1);
+                        symbol
                     };
-                    let context = distance_context(copy_length);
-                    let map_index = usize::from(block_type) * 4 + usize::from(context);
-                    let tree_index = usize::from(self.header.distance_context_map[map_index]);
-                    let tree = &self.trees.distance[tree_index];
-                    let Some(symbol) = tree.decode(reader, input, input_cursor) else {
-                        return Ok(progress(output_cursor, CompressedStatus::NeedInput));
-                    };
-                    self.distance_blocks
-                        .consume(&self.header.distance_partition, 1);
-                    self.distance_decoder = Some(DistanceDecoder::new(
+                    let decoder = DistanceDecoder::new(
                         symbol,
                         self.header.distance_postfix_bits,
                         self.header.num_direct_distance_codes,
                         recent_distances,
-                    )?);
-                    self.phase = Phase::DistanceExtra { copy_length };
-                }
-                Phase::DistanceExtra { copy_length } => {
-                    let decoder = self
-                        .distance_decoder
-                        .as_mut()
-                        .expect("distance decoder is initialized after its symbol");
+                    )?;
                     let Some(distance) = decoder.decode(reader, input, input_cursor) else {
+                        self.phase = Phase::Distance {
+                            copy_length,
+                            symbol: Some(symbol),
+                        };
                         return Ok(progress(output_cursor, CompressedStatus::NeedInput));
                     };
-                    self.distance_decoder = None;
                     let is_lz77 = self.begin_copy(copy_length, distance.value, history)?;
                     if distance.should_push && is_lz77 {
                         recent_distances.push(distance.value);
@@ -259,10 +268,6 @@ impl CompressedBlock {
                     remaining,
                     distance,
                 } => {
-                    if remaining == 0 {
-                        self.phase = Phase::Command;
-                        continue;
-                    }
                     if output_cursor == output.len() {
                         return Ok(progress(output_cursor, CompressedStatus::NeedOutput));
                     }
@@ -271,9 +276,13 @@ impl CompressedBlock {
                         history.copy_into(distance, remaining, &mut output[output_cursor..])?;
                     output_cursor += produced;
                     self.remaining -= produced;
-                    self.phase = Phase::Copy {
-                        remaining: remaining - produced,
-                        distance,
+                    self.phase = if produced == remaining {
+                        Phase::Command(None)
+                    } else {
+                        Phase::Copy {
+                            remaining: remaining - produced,
+                            distance,
+                        }
                     };
                 }
                 Phase::Dictionary => {
@@ -301,7 +310,7 @@ impl CompressedBlock {
                     dictionary.offset = end;
                     if dictionary.offset == dictionary.bytes.len() {
                         self.dictionary_output = None;
-                        self.phase = Phase::Command;
+                        self.phase = Phase::Command(None);
                     }
                 }
                 Phase::Done => {
@@ -336,15 +345,6 @@ impl CompressedBlock {
             distance,
         };
         Ok(true)
-    }
-}
-
-fn distance_context(copy_length: usize) -> u8 {
-    match copy_length {
-        2 => 0,
-        3 => 1,
-        4 => 2,
-        _ => 3,
     }
 }
 
@@ -418,6 +418,48 @@ mod tests {
         assert_eq!(result.status, CompressedStatus::Done);
         assert_eq!(result.produced, 1);
         assert_eq!(&output, b"A");
+    }
+
+    #[test]
+    fn literal_run_resumes_after_output_then_input_exhaustion() {
+        let mut codes = trees(0, 40, 0); // Insert five literals, then end the metablock.
+        codes.literal[0] = PrefixCode::from_code_lengths(&[2; 4]).unwrap();
+        let mut block = CompressedBlock::new(header(0), codes, 5);
+        let mut reader = BitReader::default();
+        let mut history = History::new(10);
+        let mut recent = RecentDistances::default();
+        let mut output = [0; 5];
+        let mut cursor = 0;
+        let mut run = |input: &[u8], cursor: &mut usize, output: &mut [u8]| {
+            block
+                .process(
+                    &mut reader,
+                    input,
+                    cursor,
+                    output,
+                    &mut history,
+                    &mut recent,
+                )
+                .unwrap()
+        };
+        let first = run(&[0b11011000], &mut cursor, &mut output[..2]);
+        assert_eq!(
+            (first.status, first.produced, cursor),
+            (CompressedStatus::NeedOutput, 2, 1)
+        );
+        cursor = 0;
+        let second = run(&[], &mut cursor, &mut output[2..]);
+        assert_eq!(
+            (second.status, second.produced),
+            (CompressedStatus::NeedInput, 2)
+        );
+        let last = run(&[2, 0xff], &mut cursor, &mut output[4..]);
+        assert_eq!(
+            (last.status, last.produced, cursor),
+            (CompressedStatus::Done, 1, 1)
+        );
+        assert_eq!(output, [0, 1, 2, 3, 1]);
+        assert_eq!(history.previous_bytes(), (1, 3));
     }
 
     #[test]
