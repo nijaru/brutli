@@ -3,6 +3,19 @@ pub(super) enum HistoryError {
     InvalidDistance,
 }
 
+// x86-64 lowers the 128-bit variable shift into a long branch sequence;
+// a table is cheaper there. AArch64 keeps the checked shift.
+#[cfg(target_arch = "x86_64")]
+const SHORT_COPY_MASKS: [u128; 17] = {
+    let mut masks = [0_u128; 17];
+    let mut count = 1;
+    while count <= 16 {
+        masks[count] = u128::MAX >> (128 - count * 8);
+        count += 1;
+    }
+    masks
+};
+
 /// Bytes before `start` belong to this call, possibly to earlier metablocks.
 /// Only older bytes live in the retained history.
 pub(super) struct Output<'a> {
@@ -130,7 +143,10 @@ impl History {
                 let target = &mut output[start..start + 16];
                 let old = u128::from_le_bytes(target[..].try_into().unwrap());
                 // Select the first count bytes, preserving the caller's suffix.
+                #[cfg(target_arch = "x86_64")]
+                let mask = SHORT_COPY_MASKS[count];
                 // For an empty copy the shift is 128 and the mask is zero.
+                #[cfg(not(target_arch = "x86_64"))]
                 let mask = u128::MAX.checked_shr((128 - count * 8) as u32).unwrap_or(0);
                 target.copy_from_slice(&((value & mask) | (old & !mask)).to_le_bytes());
                 return Ok(count);
