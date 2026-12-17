@@ -74,11 +74,16 @@ pub(super) struct HashTree {
 }
 
 impl HashTree {
-    pub(super) fn new(window_bits: u8) -> Self {
-        let window_mask = (1_usize << window_bits) - 1;
+    pub(super) fn new(window_bits: u8, input_len: usize) -> Self {
+        let max_window = 1_usize << window_bits;
+        let (capacity, window_mask) = if input_len <= max_window {
+            (input_len.max(1), usize::MAX)
+        } else {
+            (max_window, max_window - 1)
+        };
         Self {
             buckets: vec![INVALID_POSITION; BUCKET_COUNT],
-            forest: vec![0_u32; 2 * window_mask + 2].into_boxed_slice(),
+            forest: vec![0_u32; 2 * capacity].into_boxed_slice(),
             window_mask,
             dictionary: DictionarySearch::default(),
             matches: Vec::new(),
@@ -340,7 +345,7 @@ mod tests {
         // "alpha beta " repeats: the tree must report the 11-byte match and
         // any shorter prefixes in strictly increasing length order.
         let input = padded(b"alpha beta gamma alpha beta delta");
-        let mut tree = HashTree::new(window_bits());
+        let mut tree = HashTree::new(window_bits(), input.len());
         tree.store_range(&input, 0, 17, (1 << 16) - 16);
 
         let matches = tree.find_all_matches(
@@ -364,7 +369,7 @@ mod tests {
     #[test]
     fn tree_matches_respect_backward_limit() {
         let input = padded(b"alpha beta gamma alpha beta delta");
-        let mut tree = HashTree::new(window_bits());
+        let mut tree = HashTree::new(window_bits(), input.len());
         tree.store_range(&input, 0, 17, (1 << 16) - 16);
 
         // The 11-byte match sits at distance 17: within the WBITS 16
@@ -398,7 +403,7 @@ mod tests {
         // distance beyond the LZ77 window.
         let max_backward = (1_usize << 22) - 16;
         let input = padded(b"time and more of it. ");
-        let mut tree = HashTree::new(window_bits());
+        let mut tree = HashTree::new(window_bits(), input.len());
         let matches = tree.find_all_matches(
             &input,
             0,

@@ -226,10 +226,7 @@ pub(super) fn parse(
     pass: Pass,
 ) -> (Parse, [usize; 4]) {
     let window = config.max_backward_distance();
-    let tree_bits = config
-        .window_bits()
-        .min(input.len().next_power_of_two().ilog2() as u8);
-    let mut tree = HashTree::new(tree_bits);
+    let mut tree = HashTree::new(config.window_bits(), input.len());
     let store_end = input.len().saturating_sub(STORE_LOOKAHEAD - 1);
     tree.store_range(
         input,
