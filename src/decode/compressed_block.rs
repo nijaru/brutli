@@ -4,9 +4,9 @@ use super::command::{CommandDecoder, distance_context};
 use super::compressed_header::CompressedHeader;
 use super::compressed_trees::CompressedTrees;
 use super::context::LiteralContextMode;
-use super::dictionary::{self, DictionaryError};
 use super::distance::{DistanceError, RecentDistances};
 use super::history::{HistoryError, Output};
+use crate::dictionary::{self, DictionaryError};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum CompressedStatus {
@@ -54,15 +54,9 @@ pub(super) struct CompressedBlock {
     literal_blocks: BlockState,
     command_blocks: BlockState,
     distance_blocks: BlockState,
-    dictionary_output: Option<DictionaryOutput>,
+    dictionary_output: [u8; dictionary::MAX_TRANSFORMED_LENGTH],
     remaining: usize,
     phase: Phase,
-}
-
-#[derive(Debug)]
-struct DictionaryOutput {
-    bytes: Vec<u8>,
-    offset: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -81,7 +75,10 @@ enum Phase {
         remaining: usize,
         distance: usize,
     },
-    Dictionary,
+    Dictionary {
+        offset: usize,
+        end: usize,
+    },
     Done,
 }
 
@@ -93,7 +90,7 @@ impl CompressedBlock {
             distance_blocks: BlockState::new(&header.distance_partition),
             header,
             trees,
-            dictionary_output: None,
+            dictionary_output: [0; dictionary::MAX_TRANSFORMED_LENGTH],
             remaining: length,
             phase: Phase::Command(None),
         }
@@ -328,27 +325,12 @@ impl CompressedBlock {
                     }
                     self.phase = Phase::Command(None);
                 }
-                Phase::Dictionary => {
+                Phase::Dictionary { offset, end } => {
                     if output_cursor == output.len() {
                         break 'commands CompressedStatus::NeedOutput;
                     }
-                    let dictionary = self
-                        .dictionary_output
-                        .as_mut()
-                        .expect("dictionary output is initialized before dictionary phase");
-                    let produced = (dictionary.bytes.len() - dictionary.offset)
-                        .min(output.len() - output_cursor);
-                    let end = dictionary.offset + produced;
-                    let bytes = &dictionary.bytes[dictionary.offset..end];
-                    output[output_cursor..output_cursor + produced].copy_from_slice(bytes);
-                    output_cursor += produced;
-                    self.remaining -= produced;
-
-                    dictionary.offset = end;
-                    if dictionary.offset == dictionary.bytes.len() {
-                        self.dictionary_output = None;
-                        self.phase = Phase::Command(None);
-                    }
+                    output_cursor +=
+                        self.emit_dictionary(&mut output[output_cursor..], offset, end);
                 }
                 Phase::Done => break 'commands CompressedStatus::Done,
                 _ => unreachable!("command, literal and distance stages resolved above"),
@@ -374,12 +356,7 @@ impl CompressedBlock {
         max_backward_distance: usize,
     ) -> Result<bool, CompressedBlockError> {
         if distance > max_backward_distance {
-            let bytes = dictionary::transform(distance, copy_length, max_backward_distance)?;
-            if bytes.len() > self.remaining {
-                return Err(CompressedBlockError::MetaBlockOverflow);
-            }
-            self.dictionary_output = Some(DictionaryOutput { bytes, offset: 0 });
-            self.phase = Phase::Dictionary;
+            self.begin_dictionary(copy_length, distance, max_backward_distance)?;
             return Ok(false);
         }
 
@@ -391,6 +368,40 @@ impl CompressedBlock {
             distance,
         };
         Ok(true)
+    }
+
+    #[inline(never)]
+    fn begin_dictionary(
+        &mut self,
+        copy_length: usize,
+        distance: usize,
+        max_backward_distance: usize,
+    ) -> Result<(), CompressedBlockError> {
+        let end = dictionary::transform_into(
+            distance,
+            copy_length,
+            max_backward_distance,
+            &mut self.dictionary_output,
+        )?;
+        if end > self.remaining {
+            return Err(CompressedBlockError::MetaBlockOverflow);
+        }
+        self.phase = Phase::Dictionary { offset: 0, end };
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn emit_dictionary(&mut self, output: &mut [u8], offset: usize, end: usize) -> usize {
+        let produced = (end - offset).min(output.len());
+        let next = offset + produced;
+        output[..produced].copy_from_slice(&self.dictionary_output[offset..next]);
+        self.remaining -= produced;
+        self.phase = if next == end {
+            Phase::Command(None)
+        } else {
+            Phase::Dictionary { offset: next, end }
+        };
+        produced
     }
 }
 
@@ -644,23 +655,35 @@ mod tests {
         let mut block = CompressedBlock::new(header(1), trees(0, 130, 16), 4);
         let mut reader = BitReader::default();
         let mut input_cursor = 0;
-        let mut output = [0; 4];
         let mut history = History::new(10);
         let mut recent = RecentDistances::default();
 
-        let result = block
-            .process(
-                &mut reader,
-                &[],
-                &mut input_cursor,
-                &mut output,
-                &mut history,
-                &mut recent,
-            )
-            .unwrap();
-
-        assert_eq!(result.status, CompressedStatus::Done);
-        assert_eq!(&output, b"time");
+        // Pause before the word and inside it. Only the first four bytes of
+        // the transform buffer belong to this command.
+        for (i, expected) in [b"".as_slice(), b"t", b"im", b"e"].into_iter().enumerate() {
+            let mut output = [0xa5; 4];
+            let capacity = if i == 3 { output.len() } else { expected.len() };
+            let result = block
+                .process(
+                    &mut reader,
+                    &[],
+                    &mut input_cursor,
+                    &mut output[..capacity],
+                    &mut history,
+                    &mut recent,
+                )
+                .unwrap();
+            assert_eq!(
+                result.status,
+                if i == 3 {
+                    CompressedStatus::Done
+                } else {
+                    CompressedStatus::NeedOutput
+                }
+            );
+            assert_eq!(&output[..result.produced], expected);
+            assert!(output[result.produced..].iter().all(|&byte| byte == 0xa5));
+        }
         assert_eq!(recent.last(), 4);
         assert_eq!(history.previous_bytes(), (b'e', b'm'));
     }

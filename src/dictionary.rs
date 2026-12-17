@@ -71,11 +71,27 @@ pub(crate) fn word(word_length: usize, word_index: usize) -> Option<&'static [u8
     DICTIONARY.get(offset..offset.checked_add(word_length)?)
 }
 
+// RFC 7932 §8: casing preserves byte length and the longest prefix/suffix
+// pair adds 13 bytes. The decoder keeps one word across output calls.
+pub(crate) const MAX_TRANSFORMED_LENGTH: usize = MAX_WORD_LENGTH + 13;
+
+#[cfg(test)]
 pub(crate) fn transform(
     distance: usize,
     copy_length: usize,
     max_backward_distance: usize,
 ) -> Result<Vec<u8>, DictionaryError> {
+    let mut output = [0; MAX_TRANSFORMED_LENGTH];
+    let len = transform_into(distance, copy_length, max_backward_distance, &mut output)?;
+    Ok(output[..len].to_vec())
+}
+
+pub(crate) fn transform_into(
+    distance: usize,
+    copy_length: usize,
+    max_backward_distance: usize,
+    output: &mut [u8; MAX_TRANSFORMED_LENGTH],
+) -> Result<usize, DictionaryError> {
     let shift = size_bits(copy_length);
     if shift == 0 {
         return Err(DictionaryError::CopyLength);
@@ -93,10 +109,7 @@ pub(crate) fn transform(
     }
 
     let word = word(copy_length, word_index).ok_or(DictionaryError::Word)?;
-    transform_word(word, transform_index)
-}
 
-fn transform_word(word: &[u8], transform_index: usize) -> Result<Vec<u8>, DictionaryError> {
     let base = transform_index * 3;
     let prefix = affix(TRANSFORMS[base])?;
     let transform_type = TRANSFORMS[base + 1];
@@ -113,11 +126,12 @@ fn transform_word(word: &[u8], transform_index: usize) -> Result<Vec<u8>, Dictio
     };
 
     let transformed_word = &word[start..end];
-    let mut output = Vec::with_capacity(prefix.len() + transformed_word.len() + suffix.len());
-    output.extend_from_slice(prefix);
-    let word_start = output.len();
-    output.extend_from_slice(transformed_word);
-    let word_end = output.len();
+    let word_start = prefix.len();
+    let word_end = word_start + transformed_word.len();
+    let len = word_end + suffix.len();
+    output[..word_start].copy_from_slice(prefix);
+    output[word_start..word_end].copy_from_slice(transformed_word);
+    output[word_end..len].copy_from_slice(suffix);
 
     match transform_type {
         UPPERCASE_FIRST if word_start != word_end => {
@@ -132,8 +146,7 @@ fn transform_word(word: &[u8], transform_index: usize) -> Result<Vec<u8>, Dictio
         _ => {}
     }
 
-    output.extend_from_slice(suffix);
-    Ok(output)
+    Ok(len)
 }
 
 fn affix(id: u8) -> Result<&'static [u8], DictionaryError> {
@@ -176,6 +189,19 @@ mod tests {
 
     fn distance(word_index: usize, transform_index: usize, max_backward: usize) -> usize {
         max_backward + 1 + (transform_index << 10) + word_index
+    }
+
+    #[test]
+    fn every_transform_fits_the_decoder_buffer() {
+        let mut largest = 0;
+        for length in super::MIN_WORD_LENGTH..=super::MAX_WORD_LENGTH {
+            for index in 0..super::TRANSFORM_COUNT {
+                let distance = 1 + (index << size_bits(length));
+                let bytes = transform(distance, length, 0).unwrap();
+                largest = largest.max(bytes.len());
+            }
+        }
+        assert_eq!(largest, super::MAX_TRANSFORMED_LENGTH);
     }
 
     #[test]

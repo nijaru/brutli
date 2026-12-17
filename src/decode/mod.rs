@@ -12,7 +12,6 @@ mod compressed_trees;
 pub(crate) mod context;
 mod context_map;
 mod decoder;
-mod dictionary;
 #[cfg(test)]
 mod differential_tests;
 mod distance;
