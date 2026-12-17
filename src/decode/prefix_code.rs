@@ -10,7 +10,7 @@ pub(super) enum PrefixCodeError {
     Oversubscribed,
 }
 
-const ROOT_BITS: usize = 8;
+const ROOT_BITS: usize = 9;
 
 #[derive(Debug, Clone)]
 pub(super) enum PrefixCode {
@@ -103,7 +103,8 @@ impl PrefixCode {
         for bits in ROOT_BITS + 1..=max {
             for code in first[bits]..first[bits] + counts[bits] {
                 let prefix = code >> (bits - ROOT_BITS);
-                widths[(prefix as u8).reverse_bits() as usize] = (bits - ROOT_BITS) as u8;
+                widths[prefix.reverse_bits() >> (usize::BITS - ROOT_BITS as u32)] =
+                    (bits - ROOT_BITS) as u8;
             }
         }
         let mut size = root_size;
@@ -125,7 +126,9 @@ impl PrefixCode {
                 let width = widths[root];
                 let len = 1 << width;
                 if entries[root].value == 0 {
-                    // Even 256 full 7-bit secondary tables fit in a u16 offset.
+                    // At most 512 roots, each with a secondary table of at
+                    // most 2^(15 - ROOT_BITS) entries. Offsets fit in u16.
+                    debug_assert!(offset + len <= usize::from(u16::MAX));
                     entries[root] = Entry {
                         value: offset as u16,
                         bits: 0,
