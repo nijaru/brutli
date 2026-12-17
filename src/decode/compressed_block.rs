@@ -500,7 +500,10 @@ impl<'a> LiteralBlock<'a> {
         bits: BulkReader<'b>,
     ) -> BulkReader<'b> {
         let (mut word, mut available, mut tail) = bits.into_parts();
-        let trees: [_; 64] = std::array::from_fn(|i| &self.trees[usize::from(self.map[i])]);
+        let mut trees = [&self.trees[0]; 64];
+        for (tree, &index) in trees.iter_mut().zip(self.map) {
+            *tree = &self.trees[usize::from(index)];
+        }
         let mut context = self.mode.id(prev, prev2);
         for byte in output {
             if available < 15 {
