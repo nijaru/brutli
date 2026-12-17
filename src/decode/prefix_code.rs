@@ -128,7 +128,7 @@ impl PrefixCode {
     }
 
     #[inline]
-    fn lookup(&self, key: usize) -> (u16, u8) {
+    pub(super) fn lookup(&self, key: usize) -> (u16, u8) {
         match self {
             Self::Single(symbol) => (*symbol, 0),
             Self::Table { mask, entries } => {
@@ -140,16 +140,6 @@ impl PrefixCode {
                 (entry.value, entry.bits)
             }
         }
-    }
-
-    #[inline]
-    pub(super) fn decode_body(
-        &self,
-        reader: &mut BitReader,
-        input: &[u8],
-        cursor: &mut usize,
-    ) -> Option<u16> {
-        reader.read_body_symbol(input, cursor, |key| self.lookup(key))
     }
 
     #[inline]

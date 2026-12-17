@@ -70,6 +70,19 @@ impl RecentDistances {
         input: &[u8],
         cursor: &mut usize,
     ) -> Result<Option<usize>, DistanceError> {
+        self.decode_with(symbol, postfix_bits, direct_codes, |n| {
+            reader.read_bits(input, cursor, n)
+        })
+    }
+
+    #[inline(always)]
+    pub(super) fn decode_with(
+        &self,
+        symbol: u16,
+        postfix_bits: u8,
+        direct_codes: u16,
+        read: impl FnOnce(u32) -> Option<u64>,
+    ) -> Result<Option<usize>, DistanceError> {
         if symbol < SHORT_CODE_COUNT {
             return self.resolve_short(symbol).map(Some);
         }
@@ -84,7 +97,7 @@ impl RecentDistances {
         let high = code >> postfix_bits;
         let bits = 1 + (high >> 1);
         debug_assert!(bits <= MAX_DISTANCE_BITS);
-        let Some(extra) = reader.read_bits(input, cursor, u32::from(bits)) else {
+        let Some(extra) = read(u32::from(bits)) else {
             return Ok(None);
         };
         let low = code & ((1 << postfix_bits) - 1);

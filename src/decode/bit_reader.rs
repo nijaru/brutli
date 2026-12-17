@@ -8,37 +8,87 @@ pub(super) struct BitReader {
     buffered: u32,
 }
 
+pub(super) const MAX_BULK_LITERALS: usize = 15;
+
+// One insert/copy code and two extras, literals, then distance and extra.
+// Before each refill, bytes advanced * 8 is less than bits consumed plus
+// bits requested. Leave a whole word past that bound for the final load.
+const COMMAND_BITS: usize = 15 + 48 + MAX_BULK_LITERALS * 15 + 15 + 24;
+pub(super) const BULK_INPUT: usize = COMMAND_BITS.div_ceil(8) + 8;
+
+/// Command-local lookahead. Only the low `bits` belong to the reservoir;
+/// the high bits may overlap the start of `tail` until we hand back control.
+pub(super) struct BulkReader<'a> {
+    word: u64,
+    bits: u32,
+    tail: &'a [u8],
+}
+
+impl<'a> BulkReader<'a> {
+    pub(super) fn new(reader: &BitReader, tail: &'a [u8]) -> Self {
+        Self {
+            word: reader.buffer,
+            bits: reader.buffered,
+            tail,
+        }
+    }
+
+    // Reserve the final word for lookahead and budget two bytes for each
+    // literal (the longest prefix is 15 bits).
+    pub(super) fn literal_capacity(input_len: usize) -> usize {
+        input_len.saturating_sub(8) / 2
+    }
+
+    pub(super) fn has_command(&self) -> bool {
+        self.tail.len() >= BULK_INPUT
+    }
+
+    /// Restore the incremental reader and return the unadvanced input length.
+    pub(super) fn finish(self, reader: &mut BitReader) -> usize {
+        reader.buffer = self.word & ((1u64 << self.bits) - 1);
+        reader.buffered = self.bits;
+        self.tail.len()
+    }
+
+    #[inline(always)]
+    fn refill(&mut self) {
+        let next = u64::from_le_bytes(*self.tail.first_chunk().unwrap());
+        // Advance whole bytes to leave 56..=63 valid bits. Any overlap
+        // from the last load is ORed with the same immutable input bits.
+        let bytes = (63 - self.bits) / 8;
+        self.tail = &self.tail[bytes as usize..];
+        self.word |= next << self.bits;
+        self.bits += bytes * 8;
+    }
+
+    #[inline(always)]
+    pub(super) fn symbol(&mut self, tree: &super::prefix_code::PrefixCode) -> u16 {
+        if self.bits < 15 {
+            self.refill();
+        }
+        let (symbol, n) = tree.lookup(self.word as usize);
+        self.word >>= n;
+        self.bits -= u32::from(n);
+        symbol
+    }
+
+    #[inline(always)]
+    pub(super) fn extra(&mut self, n: u32) -> u64 {
+        debug_assert!(n <= 48);
+        if self.bits < n {
+            self.refill();
+        }
+        let value = self.word & ((1u64 << n) - 1);
+        self.word >>= n;
+        self.bits -= n;
+        value
+    }
+}
+
 impl BitReader {
     /// Keep enough headroom that refilling by one byte can never overflow the
     /// 64-bit staging buffer.
     const MAX_READ_BITS: u32 = 56;
-
-    /// Refill once for several symbols. A Brotli code is at most 15 bits,
-    /// so appending 32 bits when below that threshold always fits.
-    #[inline(always)]
-    pub(super) fn read_body_symbol(
-        &mut self,
-        input: &[u8],
-        cursor: &mut usize,
-        lookup: impl FnOnce(usize) -> (u16, u8),
-    ) -> Option<u16> {
-        if self.buffered < 15 {
-            let tail = &input[*cursor..];
-            let Some(word) = tail.first_chunk() else {
-                let (symbol, bits) = lookup(usize::from(self.peek16(tail)));
-                self.read_bits(input, cursor, u32::from(bits))?;
-                return Some(symbol);
-            };
-            self.buffer |= u64::from(u32::from_le_bytes(*word)) << self.buffered;
-            self.buffered += 32;
-            *cursor += 4;
-        }
-        let (symbol, bits) = lookup(self.buffer as usize);
-        debug_assert!(bits <= 15);
-        self.buffer >>= bits;
-        self.buffered -= u32::from(bits);
-        Some(symbol)
-    }
 
     /// Never rewind past this call's slice: earlier calls may have staged
     /// part of a field that cannot be returned to the current caller.
@@ -117,7 +167,39 @@ impl BitReader {
 
 #[cfg(test)]
 mod tests {
-    use super::BitReader;
+    use super::{BULK_INPUT, BitReader, BulkReader, MAX_BULK_LITERALS};
+    use crate::decode::prefix_code::PrefixCode;
+
+    #[test]
+    fn bulk_command_budget_covers_maximum_widths_at_every_alignment() {
+        // All ones selects the last 15-bit leaf. Exercise the input budget
+        // even with widths that need not occur together in a valid command.
+        let tree =
+            PrefixCode::from_code_lengths(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 15])
+                .unwrap();
+        let input = [0xff; BULK_INPUT];
+        for buffered in 0..64 {
+            let mut reader = BitReader {
+                buffer: (1_u64 << buffered) - 1,
+                buffered,
+            };
+            let mut bulk = BulkReader::new(&reader, &input);
+            assert!(bulk.has_command());
+            assert_eq!(bulk.symbol(&tree), 15);
+            assert_eq!(bulk.extra(48), (1 << 48) - 1);
+            for _ in 0..MAX_BULK_LITERALS {
+                assert_eq!(bulk.symbol(&tree), 15);
+            }
+            assert_eq!(bulk.symbol(&tree), 15);
+            assert_eq!(bulk.extra(24), (1 << 24) - 1);
+            let mut cursor = input.len() - bulk.finish(&mut reader);
+            reader.return_lookahead(0, &mut cursor);
+            assert_eq!(
+                buffered as usize + cursor * 8 - reader.buffered as usize,
+                super::COMMAND_BITS
+            );
+        }
+    }
 
     #[test]
     fn returning_lookahead_keeps_partial_byte_and_prior_input() {
@@ -125,11 +207,11 @@ mod tests {
         let mut cursor = 0;
         assert_eq!(reader.read_bits(&[0xab], &mut cursor, 12), None);
 
-        let input = [0, 0xcd, 0x12, 0x34, 0x56];
+        let input = [0, 0xcd, 0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde];
         let mut cursor = 1;
-        let symbol = reader.read_body_symbol(&input, &mut cursor, |key| ((key & 0xfff) as u16, 12));
-        assert_eq!(symbol, Some(0xdab));
-        assert_eq!(cursor, input.len());
+        let mut bits = BulkReader::new(&reader, &input[cursor..]);
+        assert_eq!(bits.extra(12), 0xdab);
+        cursor = input.len() - bits.finish(&mut reader);
         reader.return_lookahead(1, &mut cursor);
         assert_eq!(cursor, 2);
         assert_eq!(reader.read_bits(&input, &mut cursor, 4), Some(0xc));

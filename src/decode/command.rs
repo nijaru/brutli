@@ -56,8 +56,13 @@ impl CommandDecoder {
         input: &[u8],
         cursor: &mut usize,
     ) -> Option<Command> {
+        self.decode_with(|n| reader.read_bits(input, cursor, n))
+    }
+
+    #[inline(always)]
+    pub(super) fn decode_with(self, read: impl FnOnce(u32) -> Option<u64>) -> Option<Command> {
         let count = self.insert_extra_bits + self.copy_extra_bits;
-        let extra = reader.read_bits(input, cursor, u32::from(count))?;
+        let extra = read(u32::from(count))?;
         let insert = extra & ((1 << self.insert_extra_bits) - 1);
         let copy = extra >> self.insert_extra_bits;
         let copy_length = usize::from(self.copy_base) + copy as usize;

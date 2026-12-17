@@ -72,6 +72,63 @@ fn lookahead_preserves_the_next_stream_across_input_and_output_splits() {
 }
 
 #[test]
+fn bulk_and_incremental_decoding_preserve_both_buffer_suffixes() {
+    use std::io::Read;
+
+    // Mix literal runs, dictionary words and backreferences in a stream
+    // produced independently of Brutli's encoder.
+    let mut source = Vec::new();
+    let mut seed = 0x243f_6a88_u32;
+    for i in 0..256 {
+        for _ in 0..i % 73 {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            source.push(seed as u8 & 0x7f);
+        }
+        source.extend_from_slice(b" compression and transformation ");
+    }
+    let mut input = Vec::new();
+    brotli::CompressorReader::new(source.as_slice(), 4096, 5, 16)
+        .read_to_end(&mut input)
+        .unwrap();
+    let end = input.len();
+    input.extend_from_slice(&[0x5a; 80]);
+    for (read, write) in [
+        (1, 64),
+        (48, 16),
+        (49, 17),
+        (64, 15),
+        (128, 63),
+        (input.len(), 512),
+    ] {
+        let mut decoder = Decoder::new();
+        let (mut consumed, mut produced) = (0, 0);
+        loop {
+            let mut output = [0xa5; 512];
+            let stop = (consumed + read).min(input.len());
+            let step = decoder
+                .process(&input[consumed..stop], &mut output[..write])
+                .unwrap();
+            consumed += step.consumed;
+            assert!(consumed <= end);
+            assert_eq!(
+                &output[..step.produced],
+                &source[produced..produced + step.produced]
+            );
+            assert!(output[step.produced..].iter().all(|&byte| byte == 0xa5));
+            produced += step.produced;
+            match step.status {
+                DecodeStatus::Done => break,
+                DecodeStatus::NeedInput => assert_eq!(consumed, stop),
+                DecodeStatus::NeedOutput => assert_eq!(step.produced, write),
+            }
+        }
+        assert_eq!((consumed, produced), (end, source.len()));
+    }
+}
+
+#[test]
 fn one_shot_decode_is_strict_and_bounded() {
     assert_eq!(
         decompress(COMPRESSED, expected().len()).unwrap(),
