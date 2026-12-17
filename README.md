@@ -90,10 +90,10 @@ Call `finish` until it returns `Done`. `EncoderOptions` validates quality
 and window bits (`10..=24`).
 
 Qualities 5–9 share a greedy parser. Qualities 10 and 11 use a bounded
-shortest-path search to improve that parse. Quality 11 adds a wider second
-pass using updated symbol costs. The encoder compares actual bit counts,
-including headers, before choosing a parse. These settings trade speed and
-memory for smaller output.
+shortest-path search and group literal contexts by the bytes left after
+matching. Quality 11 uses the resulting symbol costs in a wider second
+search. The encoder compares actual bit counts, including headers, before
+choosing a parse. These settings trade speed and memory for smaller output.
 
 `EncoderMode::Font` selects Brotli's font distance parameters; other modes
 currently share the generic encoder path.

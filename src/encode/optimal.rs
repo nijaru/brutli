@@ -16,21 +16,29 @@ const BIT: i64 = 256;
 
 pub(super) struct Costs {
     literals: Vec<i64>,
+    contexts: Option<[u8; 64]>,
     commands: Vec<i64>,
     distances: Vec<i64>,
 }
 
+// A previously unused symbol must still be reachable on the next pass.
+fn prices(histogram: &[usize]) -> Vec<i64> {
+    let total = histogram.iter().sum::<usize>() as f64 + histogram.len() as f64 * 0.5;
+    histogram
+        .iter()
+        .map(|&n| ((total / (n as f64 + 0.5)).log2().max(1.0) * BIT as f64).round() as i64)
+        .collect()
+}
+
 impl Costs {
+    pub(super) fn set_contexts(&mut self, map: [u8; 64], histograms: &[Vec<usize>]) {
+        self.contexts = Some(map);
+        self.literals = histograms.iter().flat_map(|h| prices(h)).collect();
+    }
+
     pub(super) fn new(literals: &[usize], commands: &[usize], distances: &[usize]) -> Self {
-        // A previously unused symbol must still be reachable on the next pass.
-        fn prices(histogram: &[usize]) -> Vec<i64> {
-            let total = histogram.iter().sum::<usize>() as f64 + histogram.len() as f64 * 0.5;
-            histogram
-                .iter()
-                .map(|&n| ((total / (n as f64 + 0.5)).log2().max(1.0) * BIT as f64).round() as i64)
-                .collect()
-        }
         Self {
+            contexts: None,
             literals: prices(literals),
             commands: prices(commands),
             distances: prices(distances),
@@ -79,7 +87,8 @@ struct Search<'a> {
 }
 
 impl Search<'_> {
-    fn reset(&mut self, bytes: &[u8], recent: [usize; 4]) {
+    fn reset(&mut self, input: &[u8], base: usize, length: usize, recent: [usize; 4]) {
+        let bytes = &input[base..base + length];
         self.nodes.clear();
         self.nodes.resize(bytes.len() + 1, Node::EMPTY);
         self.nodes[0] = Node {
@@ -90,8 +99,11 @@ impl Search<'_> {
         self.literal_cost.clear();
         let mut cumulative = 0;
         self.literal_cost.push(0);
-        for &byte in bytes {
-            cumulative += self.costs.literals[usize::from(byte)];
+        for (i, &byte) in bytes.iter().enumerate() {
+            let tree = self.costs.contexts.as_ref().map_or(0, |map| {
+                usize::from(map[super::utf8_context_id(input, base + i)])
+            });
+            cumulative += self.costs.literals[tree * 256 + usize::from(byte)];
             self.literal_cost.push(cumulative);
         }
     }
@@ -234,7 +246,7 @@ pub(super) fn parse(
 
     for base in (start..input.len()).step_by(HORIZON) {
         let length = (input.len() - base).min(HORIZON);
-        search.reset(&input[base..base + length], recent);
+        search.reset(input, base, length, recent);
         let pending = base - result.tail_start;
         frontier.clear();
         let mut pos = 0;

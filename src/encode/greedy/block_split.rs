@@ -78,6 +78,19 @@ pub(super) struct GreedyBlockSplitter {
     merge_last_count: usize,
 }
 
+impl SplitResult {
+    pub(super) fn single_block(length: usize, histograms: Vec<Vec<usize>>) -> Self {
+        Self {
+            split: BlockSplit {
+                types: vec![0],
+                lengths: vec![length],
+                num_types: 1,
+            },
+            histograms,
+        }
+    }
+}
+
 impl BlockSplitEncoding {
     pub(super) fn new(split: BlockSplit) -> Option<Self> {
         if split.num_types == 1 {

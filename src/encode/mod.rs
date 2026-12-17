@@ -10,6 +10,12 @@ mod prefix_code;
 mod static_dictionary;
 pub(crate) mod stream;
 
+fn utf8_context_id(input: &[u8], position: usize) -> usize {
+    let previous = position.checked_sub(1).map_or(0, |index| input[index]);
+    let second_previous = position.checked_sub(2).map_or(0, |index| input[index]);
+    usize::from(crate::decode::context::LiteralContextMode::Utf8.id(previous, second_previous))
+}
+
 use bit_writer::BitWriter;
 use command::{ExplicitCommand, InsertCommand};
 use prefix_code::{

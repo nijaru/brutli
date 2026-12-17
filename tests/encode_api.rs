@@ -61,6 +61,44 @@ fn compression_accepts_all_quality_levels() {
 }
 
 #[test]
+fn adaptive_contexts_distinguish_two_and_three_byte_utf8_leads() {
+    // Mix binary triples with lead bytes on both sides of the 0xe0 cutoff.
+    // Self-decoding would miss a shared error in the context table.
+    let mut source = Vec::new();
+    let mut state = 37u32;
+    for _ in 0..4096 {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        let lead = match state & 3 {
+            1 => 0xe1,
+            3 => 0xd1,
+            _ => 0xc2,
+        } + ((state >> 1) % 14) as u8;
+        let middle = 0x80 | ((state >> 8) as u8 & 63);
+        let last = if state & 1 != 0 {
+            0x80 | ((state >> 16) as u8 & 63)
+        } else {
+            b'a' + ((state >> 16) % 26) as u8
+        };
+        source.extend_from_slice(&[lead, middle, last]);
+        if state & 31 == 0 {
+            source.extend_from_slice(b"repeated text to interleave copies and literals");
+        }
+    }
+    for quality in [10, 11] {
+        let encoded = brutli::compress_with_quality(&source, quality).unwrap();
+        let mut decoded = vec![0; source.len() + 1];
+        let info = brotli_decompressor::brotli_decode(&encoded, &mut decoded);
+        assert!(matches!(
+            info.result,
+            brotli_decompressor::BrotliResult::ResultSuccess
+        ));
+        assert_eq!(&decoded[..info.decoded_size], source);
+    }
+}
+
+#[test]
 fn high_quality_parsing_beats_greedy_on_mixed_text() {
     let mut source = Vec::new();
     for i in 0..300 {

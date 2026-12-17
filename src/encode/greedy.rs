@@ -1,4 +1,5 @@
 mod block_split;
+mod literal_context;
 
 use block_split::{
     BlockCursor, BlockSplitEncoding, GreedyBlockSplitter, SplitResult, write_context_map,
@@ -15,11 +16,11 @@ use super::optimal;
 use super::prefix_code::PrefixEncoding;
 use super::{
     COMMAND_ALPHABET_SIZE, EncoderConfig, LITERAL_ALPHABET_SIZE, MAX_META_BLOCK_SIZE,
-    nibbles_for_length, write_compressed_metablock_header, write_final_empty_metablock,
-    write_simple_compressed_header, write_uncompressed_metablock, write_window_bits,
+    nibbles_for_length, utf8_context_id, write_compressed_metablock_header,
+    write_final_empty_metablock, write_simple_compressed_header, write_uncompressed_metablock,
+    write_window_bits,
 };
 
-const UTF8_LITERAL_CONTEXT_MODE: u64 = 2;
 const CONTEXT_SAMPLE_STRIDE: usize = 4096;
 const CONTEXT_SAMPLE_LENGTH: usize = 64;
 const COMPLEX_CONTEXT_MIN_SIZE: usize = 1 << 20;
@@ -43,10 +44,10 @@ struct EncodedMatch {
     distance: Option<DistanceCode>,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug)]
 struct LiteralContextPlan {
     count: usize,
-    map: &'static [u8; 64],
+    map: [u8; 64],
 }
 
 struct GreedySplits {
@@ -150,7 +151,7 @@ fn build_bundle(
             input,
             parsed.insert_start,
             parsed.insert_start + parsed.insert_length,
-            literal_context,
+            &literal_context,
             &mut literal_frequencies,
             &mut literal_splitter,
         );
@@ -171,7 +172,7 @@ fn build_bundle(
             input,
             tail_start,
             chunk_end,
-            literal_context,
+            &literal_context,
             &mut literal_frequencies,
             &mut literal_splitter,
         );
@@ -308,13 +309,13 @@ impl EncodingBundle {
             4,
         ); // NDIRECT
         for _ in 0..literal_split.num_types() {
-            writer.write_bits(UTF8_LITERAL_CONTEXT_MODE, 2);
+            writer.write_bits(LiteralContextMode::Utf8 as u64, 2);
         }
         write_literal_context_map(
             writer,
             literal_split.num_types(),
             literal_codes.len(),
-            self.literal_context,
+            &self.literal_context,
         )?;
         write_trivial_context_map(writer, distance_codes.len(), 2)?;
 
@@ -342,7 +343,7 @@ impl EncodingBundle {
                 input,
                 encoded.parsed.insert_start,
                 encoded.parsed.insert_start + encoded.parsed.insert_length,
-                self.literal_context,
+                &self.literal_context,
             );
             if let Some(distance) = encoded.distance {
                 let distance_tree = distance_cursor.before_symbol(writer);
@@ -362,7 +363,7 @@ impl EncodingBundle {
                 input,
                 self.tail_start,
                 input.len(),
-                self.literal_context,
+                &self.literal_context,
             );
         }
 
@@ -398,11 +399,22 @@ impl EncodingBundle {
             writer.bit_len()
         };
         let prices = |bundle: &Self| {
-            optimal::Costs::new(
+            let mut costs = optimal::Costs::new(
                 &bundle.literal_frequencies,
                 &bundle.command_frequencies,
                 &bundle.distance_frequencies,
-            )
+            );
+            // With multiple block types the tree also depends on the literal
+            // index, which changes as the search tries different copy lengths.
+            if bundle.literal_context.count > 1
+                && bundle.splits.literal.histograms.len() == bundle.literal_context.count
+            {
+                costs.set_contexts(
+                    bundle.literal_context.map,
+                    &bundle.splits.literal.histograms,
+                );
+            }
+            costs
         };
         let mut best = self;
         let mut bits = size(&best);
@@ -412,12 +424,23 @@ impl EncodingBundle {
             if parse.commands.is_empty() {
                 break;
             }
-            let Some(candidate) =
+            let Some(mut candidate) =
                 build_bundle(input, start, config, &parse.commands, parse.tail_start)
             else {
                 break;
             };
-            let candidate_bits = size(&candidate);
+            let mut candidate_bits = size(&candidate);
+            if let Some((plan, split)) = candidate.adaptive_literals(input) {
+                let old_plan = std::mem::replace(&mut candidate.literal_context, plan);
+                let old_split = std::mem::replace(&mut candidate.splits.literal, split);
+                let bits = size(&candidate);
+                if bits < candidate_bits {
+                    candidate_bits = bits;
+                } else {
+                    candidate.literal_context = old_plan;
+                    candidate.splits.literal = old_split;
+                }
+            }
             if candidate_bits < bits {
                 best = candidate;
                 bits = candidate_bits;
@@ -605,13 +628,13 @@ fn choose_q5_literal_context(input: &[u8]) -> LiteralContextPlan {
     if input.len() < CONTEXT_SAMPLE_LENGTH {
         return LiteralContextPlan {
             count: 1,
-            map: &NO_LITERAL_CONTEXT_MAP,
+            map: NO_LITERAL_CONTEXT_MAP,
         };
     }
     if input.len() >= COMPLEX_CONTEXT_MIN_SIZE && should_use_complex_context(input) {
         return LiteralContextPlan {
             count: 13,
-            map: &COMPLEX_UTF8_CONTEXT_MAP,
+            map: COMPLEX_UTF8_CONTEXT_MAP,
         };
     }
 
@@ -641,12 +664,12 @@ fn choose_q5_literal_context(input: &[u8]) -> LiteralContextPlan {
     if entropy_one - entropy_two < CONTEXT_SAVINGS_THRESHOLD {
         LiteralContextPlan {
             count: 1,
-            map: &NO_LITERAL_CONTEXT_MAP,
+            map: NO_LITERAL_CONTEXT_MAP,
         }
     } else {
         LiteralContextPlan {
             count: 2,
-            map: &SIMPLE_UTF8_CONTEXT_MAP,
+            map: SIMPLE_UTF8_CONTEXT_MAP,
         }
     }
 }
@@ -697,7 +720,7 @@ fn collect_literals(
     input: &[u8],
     start: usize,
     end: usize,
-    context_plan: LiteralContextPlan,
+    context_plan: &LiteralContextPlan,
     frequencies: &mut [usize],
     splitter: &mut GreedyBlockSplitter,
 ) {
@@ -720,7 +743,7 @@ fn write_literal_context_map(
     writer: &mut BitWriter,
     block_types: usize,
     literal_trees: usize,
-    context_plan: LiteralContextPlan,
+    context_plan: &LiteralContextPlan,
 ) -> Option<()> {
     if context_plan.count == 1 {
         return write_trivial_context_map(writer, literal_trees, 6);
@@ -729,7 +752,7 @@ fn write_literal_context_map(
     let mut map = Vec::with_capacity(block_types * 64);
     for block_type in 0..block_types {
         let tree_offset = block_type * context_plan.count;
-        for &context in context_plan.map {
+        for &context in &context_plan.map {
             map.push(u8::try_from(tree_offset + usize::from(context)).ok()?);
         }
     }
@@ -754,12 +777,6 @@ pub(super) fn seed_empty_histogram(frequencies: &mut [usize]) {
     }
 }
 
-fn utf8_context_id(input: &[u8], position: usize) -> usize {
-    let previous = position.checked_sub(1).map_or(0, |index| input[index]);
-    let second_previous = position.checked_sub(2).map_or(0, |index| input[index]);
-    usize::from(LiteralContextMode::Utf8.id(previous, second_previous))
-}
-
 fn write_literal_slice(writer: &mut BitWriter, code: &PrefixEncoding, literals: &[u8]) {
     for &literal in literals {
         code.write_symbol(writer, u16::from(literal));
@@ -773,7 +790,7 @@ fn write_split_literal_range(
     input: &[u8],
     start: usize,
     end: usize,
-    context_plan: LiteralContextPlan,
+    context_plan: &LiteralContextPlan,
 ) {
     for position in start..end {
         let block_type = cursor.before_symbol(writer);
