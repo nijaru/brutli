@@ -100,17 +100,22 @@ static TEXT: LazyLock<Case> = LazyLock::new(|| {
 static REPETITIVE: LazyLock<Case> =
     LazyLock::new(|| Case::new(b"abc123abc123abc123abc123".repeat(4096)));
 
-static BINARY: LazyLock<Case> = LazyLock::new(|| {
+static BINARY: LazyLock<Case> = LazyLock::new(|| random_bytes(0xff));
+// Reducing the alphabet makes Huffman coding worthwhile without introducing
+// the long matches of the repetitive fixtures.
+static LITERALS: LazyLock<Case> = LazyLock::new(|| random_bytes(0x7f));
+
+fn random_bytes(mask: u8) -> Case {
     let mut source = Vec::with_capacity(64 * 1024);
     let mut state = 0x243f_6a88_u32;
     for _ in 0..source.capacity() {
         state ^= state << 13;
         state ^= state >> 17;
         state ^= state << 5;
-        source.push(state as u8);
+        source.push(state as u8 & mask);
     }
     Case::new(source)
-});
+}
 
 fn main() {
     divan::main();
@@ -357,6 +362,7 @@ macro_rules! decode_benches {
 decode_benches!(text, TEXT);
 decode_benches!(repetitive, REPETITIVE);
 decode_benches!(binary, BINARY);
+decode_benches!(literals, LITERALS);
 
 #[cfg(feature = "current-google-reference")]
 mod corpus {

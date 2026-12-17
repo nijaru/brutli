@@ -46,7 +46,7 @@ if [[ -n "${GOOGLE_BROTLI_BUILD}" ]]; then
   RECORD_SAMPLE_SIZE="${RECORD_SAMPLE_SIZE:-500}"
 else
   echo "GOOGLE_BROTLI_BUILD is not set; profiling synthetic cases only"
-  cases=(binary repetitive text)
+  cases=(binary literals repetitive text)
   SAMPLE_SIZE="${SAMPLE_SIZE:-1000}"
   RECORD_SAMPLE_SIZE="${RECORD_SAMPLE_SIZE:-20000}"
 fi
