@@ -8,6 +8,46 @@ fn next_u32(state: &mut u32) -> u32 {
 }
 
 #[test]
+fn short_copies_preserve_the_unwritten_suffix() {
+    // Exercise a growing ring, an exact wrap and a wrap inside the source word.
+    let mut state = 0x0123_4567;
+    let bytes: Vec<_> = (0..1100).map(|_| next_u32(&mut state) as u8).collect();
+    for retained in [120, 1024, 1031] {
+        let mut history = History::new(10);
+        history.push_slice(&bytes[..retained]);
+        for start in [0, 7, 24] {
+            let end = retained + start;
+            for distance in 1..=48 {
+                for count in 0..=17 {
+                    for capacity in [7, 15, 16, 23] {
+                        let mut output = [0xa5; 48];
+                        output[..start].copy_from_slice(&bytes[retained..end]);
+                        let mut expected = output;
+                        let produced = count.min(capacity);
+                        for i in 0..produced {
+                            expected[start + i] = bytes[end - distance + i % distance];
+                        }
+                        assert_eq!(
+                            history.copy_at(
+                                &mut output[..start + capacity],
+                                start,
+                                distance,
+                                count
+                            ),
+                            Ok(produced)
+                        );
+                        assert_eq!(
+                            output, expected,
+                            "retained={retained} start={start} distance={distance} count={count} capacity={capacity}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn bulk_history_matches_bytewise_reference_across_wraps() {
     let mut history = History::new(10);
     let mut model = Vec::new();

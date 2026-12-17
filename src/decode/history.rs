@@ -112,6 +112,30 @@ impl History {
         if distance == 0 || distance > self.distance_limit(start) {
             return Err(HistoryError::InvalidDistance);
         }
+        // A single masked word avoids a variable-length memmove for short
+        // matches. The load may overlap the store, but every selected byte
+        // must already exist in one contiguous source before we write.
+        if count <= 16 && distance >= count && output.len() - start >= 16 {
+            let source = if distance <= start {
+                &output[start - distance..]
+            } else if distance - start >= count {
+                let index = self.write.wrapping_sub(distance - start) & self.ring_mask;
+                &self.buffer[index..]
+            } else {
+                // The match starts in the ring and ends in this output.
+                &[]
+            };
+            if let Some(word) = source.first_chunk() {
+                let value = u128::from_le_bytes(*word);
+                let target = &mut output[start..start + 16];
+                let old = u128::from_le_bytes(target[..].try_into().unwrap());
+                // Select the first count bytes, preserving the caller's suffix.
+                // For an empty copy the shift is 128 and the mask is zero.
+                let mask = u128::MAX.checked_shr((128 - count * 8) as u32).unwrap_or(0);
+                target.copy_from_slice(&((value & mask) | (old & !mask)).to_le_bytes());
+                return Ok(count);
+            }
+        }
         let produced = count.min(output.len() - start);
         let end = start + produced;
         let mut pos = start;
