@@ -1,5 +1,5 @@
 use super::bit_reader::BitReader;
-use super::prefix_code::{PrefixCode, PrefixSymbolDecoder};
+use super::prefix_code::PrefixCode;
 use super::prefix_code_decoder::{PrefixCodeDecoder, PrefixCodeDecoderError};
 
 const BLOCK_LENGTH_OFFSETS: [usize; 26] = [
@@ -128,7 +128,6 @@ impl BlockPartitionDecoder {
 
 #[derive(Debug, Default)]
 pub(super) struct BlockLengthDecoder {
-    symbol_decoder: PrefixSymbolDecoder,
     pending_symbol: Option<u8>,
 }
 
@@ -143,7 +142,7 @@ impl BlockLengthDecoder {
         let symbol = match self.pending_symbol {
             Some(symbol) => symbol,
             None => {
-                let symbol = code.decode(&mut self.symbol_decoder, reader, input, cursor)? as u8;
+                let symbol = code.decode(reader, input, cursor)? as u8;
                 debug_assert!(usize::from(symbol) < BLOCK_LENGTH_OFFSETS.len());
                 self.pending_symbol = Some(symbol);
                 symbol

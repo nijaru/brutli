@@ -1,5 +1,5 @@
 use super::bit_reader::BitReader;
-use super::prefix_code::{PrefixCode, PrefixCodeError, PrefixSymbolDecoder};
+use super::prefix_code::{PrefixCode, PrefixCodeError};
 
 const CODE_LENGTH_ORDER: [u8; 18] = [1, 2, 3, 4, 0, 5, 17, 6, 16, 7, 8, 9, 10, 11, 12, 13, 14, 15];
 const INITIAL_REPEATED_CODE_LENGTH: u8 = 8;
@@ -31,7 +31,6 @@ pub(super) struct ComplexPrefixCodeDecoder {
     code_length_space: i16,
     code_length_nonzero: u8,
     code_length_code: Option<PrefixCode>,
-    code_length_symbol: PrefixSymbolDecoder,
     lengths: Vec<u8>,
     symbol_index: usize,
     previous_nonzero: u8,
@@ -62,7 +61,6 @@ impl ComplexPrefixCodeDecoder {
             code_length_space: 32,
             code_length_nonzero: 0,
             code_length_code: None,
-            code_length_symbol: PrefixSymbolDecoder::default(),
             lengths: vec![0; usize::from(alphabet_size)],
             symbol_index: 0,
             previous_nonzero: INITIAL_REPEATED_CODE_LENGTH,
@@ -121,9 +119,7 @@ impl ComplexPrefixCodeDecoder {
                         .code_length_code
                         .as_ref()
                         .expect("code-length prefix code is initialized before decoding lengths");
-                    let Some(symbol) =
-                        code.decode(&mut self.code_length_symbol, reader, input, cursor)
-                    else {
+                    let Some(symbol) = code.decode(reader, input, cursor) else {
                         return Ok(None);
                     };
 
@@ -286,7 +282,6 @@ mod tests {
         CODE_LENGTH_ORDER, CodeLengthValueDecoder, ComplexPrefixCodeDecoder, ComplexPrefixCodeError,
     };
     use crate::decode::bit_reader::BitReader;
-    use crate::decode::prefix_code::PrefixSymbolDecoder;
 
     #[derive(Default)]
     struct Bits {
@@ -373,14 +368,8 @@ mod tests {
         let encoded = encoded.into_bytes();
         let mut data_reader = BitReader::default();
         let mut data_cursor = 0;
-        let mut symbol_state = PrefixSymbolDecoder::default();
         assert_eq!(
-            code.decode(
-                &mut symbol_state,
-                &mut data_reader,
-                &encoded,
-                &mut data_cursor,
-            ),
+            code.decode(&mut data_reader, &encoded, &mut data_cursor,),
             Some(0xa5)
         );
     }
@@ -414,14 +403,8 @@ mod tests {
         let encoded = encoded.into_bytes();
         let mut data_reader = BitReader::default();
         let mut data_cursor = 0;
-        let mut symbol_state = PrefixSymbolDecoder::default();
         assert_eq!(
-            code.decode(
-                &mut symbol_state,
-                &mut data_reader,
-                &encoded,
-                &mut data_cursor,
-            ),
+            code.decode(&mut data_reader, &encoded, &mut data_cursor,),
             Some(200)
         );
     }

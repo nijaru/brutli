@@ -123,7 +123,6 @@ fn distance_alphabet_size(distance_postfix_bits: u8, num_direct_distance_codes: 
 mod tests {
     use super::{CompressedTreesDecoder, distance_alphabet_size};
     use crate::decode::bit_reader::BitReader;
-    use crate::decode::prefix_code::PrefixSymbolDecoder;
 
     #[derive(Default)]
     struct Bits {
@@ -182,22 +181,21 @@ mod tests {
         assert_eq!(trees.command.len(), 1);
         assert_eq!(trees.distance.len(), 1);
 
-        let mut state = PrefixSymbolDecoder::default();
         let mut no_input_cursor = 0;
         assert_eq!(
-            trees.literal[0].decode(&mut state, &mut reader, &[], &mut no_input_cursor),
+            trees.literal[0].decode(&mut reader, &[], &mut no_input_cursor),
             Some(65)
         );
         assert_eq!(
-            trees.literal[1].decode(&mut state, &mut reader, &[], &mut no_input_cursor),
+            trees.literal[1].decode(&mut reader, &[], &mut no_input_cursor),
             Some(66)
         );
         assert_eq!(
-            trees.command[0].decode(&mut state, &mut reader, &[], &mut no_input_cursor),
+            trees.command[0].decode(&mut reader, &[], &mut no_input_cursor),
             Some(42)
         );
         assert_eq!(
-            trees.distance[0].decode(&mut state, &mut reader, &[], &mut no_input_cursor),
+            trees.distance[0].decode(&mut reader, &[], &mut no_input_cursor),
             Some(7)
         );
     }

@@ -28,10 +28,6 @@ pub(super) struct PrefixCodeDecoder {
 }
 
 #[derive(Debug, Default)]
-#[expect(
-    clippy::large_enum_variant,
-    reason = "keeping complex prefix-code construction inline avoids a heap allocation per tree"
-)]
 enum State {
     #[default]
     Representation,
@@ -94,7 +90,6 @@ impl PrefixCodeDecoder {
 mod tests {
     use super::PrefixCodeDecoder;
     use crate::decode::bit_reader::BitReader;
-    use crate::decode::prefix_code::PrefixSymbolDecoder;
 
     const CODE_LENGTH_ORDER: [u8; 18] =
         [1, 2, 3, 4, 0, 5, 17, 6, 16, 7, 8, 9, 10, 11, 12, 13, 14, 15];
@@ -159,25 +154,14 @@ mod tests {
         encoded.push_prefix(1, 1);
         let encoded = encoded.into_bytes();
         let mut symbol_reader = BitReader::default();
-        let mut symbol_state = PrefixSymbolDecoder::default();
         let mut symbol_cursor = 0;
 
         assert_eq!(
-            code.decode(
-                &mut symbol_state,
-                &mut symbol_reader,
-                &encoded,
-                &mut symbol_cursor,
-            ),
+            code.decode(&mut symbol_reader, &encoded, &mut symbol_cursor,),
             Some(2)
         );
         assert_eq!(
-            code.decode(
-                &mut symbol_state,
-                &mut symbol_reader,
-                &encoded,
-                &mut symbol_cursor,
-            ),
+            code.decode(&mut symbol_reader, &encoded, &mut symbol_cursor,),
             Some(5)
         );
     }
@@ -206,16 +190,10 @@ mod tests {
         encoded.push_prefix(0x7b, 8);
         let encoded = encoded.into_bytes();
         let mut symbol_reader = BitReader::default();
-        let mut symbol_state = PrefixSymbolDecoder::default();
         let mut symbol_cursor = 0;
 
         assert_eq!(
-            code.decode(
-                &mut symbol_state,
-                &mut symbol_reader,
-                &encoded,
-                &mut symbol_cursor,
-            ),
+            code.decode(&mut symbol_reader, &encoded, &mut symbol_cursor,),
             Some(0x7b)
         );
     }

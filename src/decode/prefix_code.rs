@@ -10,10 +10,21 @@ pub(super) enum PrefixCodeError {
     Oversubscribed,
 }
 
+const ROOT_BITS: usize = 8;
+
 #[derive(Debug, Clone)]
 pub(super) enum PrefixCode {
     Single(u16),
-    Canonical(CanonicalCode),
+    Table { mask: usize, entries: Box<[Entry]> },
+}
+
+/// Leaves store the symbol and total bit count. Branches store the offset
+/// and mask of a secondary table, with bits == 0.
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct Entry {
+    value: u16,
+    bits: u8,
+    mask: u8,
 }
 
 impl PrefixCode {
@@ -22,158 +33,128 @@ impl PrefixCode {
     }
 
     pub(super) fn from_code_lengths(lengths: &[u8]) -> Result<Self, PrefixCodeError> {
-        let non_zero = lengths.iter().filter(|&&length| length != 0).count();
-        if non_zero == 0 {
-            return Err(PrefixCodeError::Empty);
+        let mut counts = [0_usize; MAX_CODE_BITS + 1];
+        for &length in lengths {
+            *counts
+                .get_mut(usize::from(length))
+                .ok_or(PrefixCodeError::InvalidCodeLength)? += 1;
         }
-        if non_zero == 1 {
-            let symbol = lengths
-                .iter()
-                .position(|&length| length != 0)
-                .expect("non-zero code length was counted");
-            return Ok(Self::Single(symbol as u16));
+        match lengths.len() - counts[0] {
+            0 => return Err(PrefixCodeError::Empty),
+            1 => {
+                return Ok(Self::Single(
+                    lengths.iter().position(|&n| n != 0).unwrap() as u16
+                ));
+            }
+            _ => {}
         }
 
-        CanonicalCode::from_code_lengths(lengths).map(Self::Canonical)
+        // Assign canonical codes and verify that they fill exactly one tree
+        // before allocating tables. Zero-length symbols occupy no code space.
+        let mut first = [0_usize; MAX_CODE_BITS + 1];
+        let mut end = 0;
+        for bits in 1..=MAX_CODE_BITS {
+            first[bits] = end << 1;
+            end = first[bits] + counts[bits];
+        }
+        match end.cmp(&(1 << MAX_CODE_BITS)) {
+            std::cmp::Ordering::Less => return Err(PrefixCodeError::Incomplete),
+            std::cmp::Ordering::Greater => return Err(PrefixCodeError::Oversubscribed),
+            std::cmp::Ordering::Equal => {}
+        }
+
+        let max = counts.iter().rposition(|&n| n != 0).unwrap();
+        let root_size = 1 << max.min(ROOT_BITS);
+        let mask = root_size - 1;
+        let mut widths = [0_u8; 1 << ROOT_BITS];
+        // The stream presents the first code bit in the low bit of a byte.
+        // Each long-code prefix needs only its own longest suffix width.
+        for bits in ROOT_BITS + 1..=max {
+            for code in first[bits]..first[bits] + counts[bits] {
+                let prefix = code >> (bits - ROOT_BITS);
+                widths[(prefix as u8).reverse_bits() as usize] = (bits - ROOT_BITS) as u8;
+            }
+        }
+        let mut size = root_size;
+        if max > ROOT_BITS {
+            for width in widths.into_iter().filter(|&w| w != 0) {
+                size += 1 << width;
+            }
+        }
+        let mut entries = vec![Entry::default(); size];
+        let mut offset = root_size;
+        for (symbol, &bits) in lengths.iter().enumerate() {
+            if bits == 0 {
+                continue;
+            }
+            let next = &mut first[usize::from(bits)];
+            let key = next.reverse_bits() >> (usize::BITS - u32::from(bits));
+            *next += 1;
+            let root = key & mask;
+            let (table, start, stride) = if usize::from(bits) <= ROOT_BITS {
+                (&mut entries[..root_size], key, 1 << bits)
+            } else {
+                let width = widths[root];
+                let len = 1 << width;
+                if entries[root].value == 0 {
+                    // Even 256 full 7-bit secondary tables fit in a u16 offset.
+                    entries[root] = Entry {
+                        value: offset as u16,
+                        bits: 0,
+                        mask: (len - 1) as u8,
+                    };
+                    offset += len;
+                }
+                let base = usize::from(entries[root].value);
+                (
+                    &mut entries[base..base + len],
+                    key >> ROOT_BITS,
+                    1 << (usize::from(bits) - ROOT_BITS),
+                )
+            };
+            for index in (start..table.len()).step_by(stride) {
+                table[index] = Entry {
+                    value: symbol as u16,
+                    bits,
+                    mask: 0,
+                };
+            }
+        }
+        debug_assert_eq!(offset, size);
+        Ok(Self::Table {
+            mask,
+            entries: entries.into_boxed_slice(),
+        })
     }
 
+    #[inline]
     pub(super) fn decode(
         &self,
-        state: &mut PrefixSymbolDecoder,
         reader: &mut BitReader,
         input: &[u8],
         cursor: &mut usize,
     ) -> Option<u16> {
         match self {
             Self::Single(symbol) => Some(*symbol),
-            Self::Canonical(code) => code.decode(state, reader, input, cursor),
-        }
-    }
-}
-
-#[derive(Debug, Clone)]
-pub(super) struct CanonicalCode {
-    counts: [u16; MAX_CODE_BITS + 1],
-    first_code: [u16; MAX_CODE_BITS + 1],
-    first_symbol: [u16; MAX_CODE_BITS + 1],
-    symbols: Vec<u16>,
-    max_len: u8,
-}
-
-impl CanonicalCode {
-    fn from_code_lengths(lengths: &[u8]) -> Result<Self, PrefixCodeError> {
-        let mut counts = [0_u16; MAX_CODE_BITS + 1];
-        let mut non_zero = 0_usize;
-        let mut max_len = 0_u8;
-
-        for &length in lengths {
-            if usize::from(length) > MAX_CODE_BITS {
-                return Err(PrefixCodeError::InvalidCodeLength);
-            }
-            if length != 0 {
-                counts[usize::from(length)] += 1;
-                non_zero += 1;
-                max_len = max_len.max(length);
+            Self::Table { mask, entries } => {
+                let key = usize::from(reader.peek16(&input[*cursor..]));
+                let mut entry = entries[key & mask];
+                if entry.bits == 0 {
+                    entry = entries
+                        [usize::from(entry.value) + ((key >> ROOT_BITS) & usize::from(entry.mask))];
+                }
+                // Prefix freedom makes zero-padded lookahead valid whenever
+                // the selected leaf's entire code is present.
+                reader.read_bits(input, cursor, u32::from(entry.bits))?;
+                Some(entry.value)
             }
         }
-
-        if non_zero == 0 {
-            return Err(PrefixCodeError::Empty);
-        }
-
-        let full = 1_usize << MAX_CODE_BITS;
-        let used = counts
-            .iter()
-            .enumerate()
-            .skip(1)
-            .map(|(length, &count)| usize::from(count) << (MAX_CODE_BITS - length))
-            .sum::<usize>();
-        if used < full {
-            return Err(PrefixCodeError::Incomplete);
-        }
-        if used > full {
-            return Err(PrefixCodeError::Oversubscribed);
-        }
-
-        let mut first_code = [0_u16; MAX_CODE_BITS + 1];
-        let mut next = 0_u16;
-        for length in 1..=MAX_CODE_BITS {
-            next = (next + counts[length - 1]) << 1;
-            first_code[length] = next;
-        }
-
-        let mut first_symbol = [0_u16; MAX_CODE_BITS + 1];
-        let mut symbol_offset = 0_u16;
-        for length in 1..=MAX_CODE_BITS {
-            first_symbol[length] = symbol_offset;
-            symbol_offset += counts[length];
-        }
-
-        let mut next_symbol = first_symbol;
-        let mut symbols = vec![0_u16; non_zero];
-        for (symbol, &length) in lengths.iter().enumerate() {
-            if length == 0 {
-                continue;
-            }
-
-            let length = usize::from(length);
-            let index = usize::from(next_symbol[length]);
-            symbols[index] = symbol as u16;
-            next_symbol[length] += 1;
-        }
-
-        Ok(Self {
-            counts,
-            first_code,
-            first_symbol,
-            symbols,
-            max_len,
-        })
-    }
-
-    fn decode(
-        &self,
-        state: &mut PrefixSymbolDecoder,
-        reader: &mut BitReader,
-        input: &[u8],
-        cursor: &mut usize,
-    ) -> Option<u16> {
-        loop {
-            let bit = reader.read_bits(input, cursor, 1)? as u16;
-            state.code = (state.code << 1) | bit;
-            state.length += 1;
-
-            let length = usize::from(state.length);
-            let count = self.counts[length];
-            let first = self.first_code[length];
-            if count != 0 && state.code >= first && state.code - first < count {
-                let index = self.first_symbol[length] + (state.code - first);
-                let symbol = self.symbols[usize::from(index)];
-                state.reset();
-                return Some(symbol);
-            }
-
-            debug_assert!(state.length < self.max_len);
-        }
-    }
-}
-
-#[derive(Debug, Default)]
-pub(super) struct PrefixSymbolDecoder {
-    code: u16,
-    length: u8,
-}
-
-impl PrefixSymbolDecoder {
-    fn reset(&mut self) {
-        self.code = 0;
-        self.length = 0;
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{PrefixCode, PrefixCodeError, PrefixSymbolDecoder};
+    use super::{PrefixCode, PrefixCodeError};
     use crate::decode::bit_reader::BitReader;
 
     #[derive(Default)]
@@ -220,11 +201,10 @@ mod tests {
         let input = bits.into_bytes();
 
         let mut reader = BitReader::default();
-        let mut state = PrefixSymbolDecoder::default();
         let mut cursor = 0;
         for &(expected, _, _) in &expected_codes {
             assert_eq!(
-                code.decode(&mut state, &mut reader, &input, &mut cursor),
+                code.decode(&mut reader, &input, &mut cursor),
                 Some(expected)
             );
         }
@@ -234,13 +214,9 @@ mod tests {
     fn single_symbol_consumes_no_bits() {
         let code = PrefixCode::single(42);
         let mut reader = BitReader::default();
-        let mut state = PrefixSymbolDecoder::default();
         let mut cursor = 0;
 
-        assert_eq!(
-            code.decode(&mut state, &mut reader, &[0xff], &mut cursor),
-            Some(42)
-        );
+        assert_eq!(code.decode(&mut reader, &[0xff], &mut cursor), Some(42));
         assert_eq!(cursor, 0);
     }
 
@@ -254,28 +230,75 @@ mod tests {
         let input = bits.into_bytes();
 
         let mut reader = BitReader::default();
-        let mut state = PrefixSymbolDecoder::default();
         let mut first_cursor = 0;
 
         assert_eq!(
-            code.decode(&mut state, &mut reader, &input[..1], &mut first_cursor),
+            code.decode(&mut reader, &input[..1], &mut first_cursor),
             Some(3)
         );
         assert_eq!(
-            code.decode(&mut state, &mut reader, &input[..1], &mut first_cursor),
+            code.decode(&mut reader, &input[..1], &mut first_cursor),
             Some(3)
         );
         assert_eq!(
-            code.decode(&mut state, &mut reader, &input[..1], &mut first_cursor),
+            code.decode(&mut reader, &input[..1], &mut first_cursor),
             None
         );
         assert_eq!(first_cursor, 1);
 
         let mut second_cursor = 0;
         assert_eq!(
-            code.decode(&mut state, &mut reader, &input[1..], &mut second_cursor),
+            code.decode(&mut reader, &input[1..], &mut second_cursor),
             Some(3)
         );
+    }
+
+    #[test]
+    fn long_codes_resume_at_every_alignment_without_claiming_trailing_bytes() {
+        let code =
+            PrefixCode::from_code_lengths(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 15])
+                .unwrap();
+        for padding in 0..8 {
+            for symbol in 0..16_u16 {
+                let length = (symbol + 1).min(15) as u8;
+                let mut bits = Bits::default();
+                bits.push_prefix(0, padding);
+                bits.push_prefix((1 << length) - if symbol == 15 { 1 } else { 2 }, length);
+                let mut data = bits.into_bytes();
+                let end = data.len();
+                data.extend([0xa5, 0xff]);
+                for split in 1..=end {
+                    let mut reader = BitReader::default();
+                    let mut cursor = 0;
+                    reader
+                        .read_bits(&data, &mut cursor, padding.into())
+                        .unwrap();
+                    if split < end {
+                        assert_eq!(code.decode(&mut reader, &data[..split], &mut cursor), None);
+                        assert_eq!(cursor, split);
+                    }
+                    assert_eq!(code.decode(&mut reader, &data, &mut cursor), Some(symbol));
+                    assert_eq!(cursor, end);
+                    assert!(reader.align_to_byte_with_zero_fill());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn secondary_tables_cover_every_nine_bit_symbol() {
+        let code = PrefixCode::from_code_lengths(&[9; 512]).unwrap();
+        for symbol in 0..512 {
+            let mut bits = Bits::default();
+            bits.push_prefix(symbol, 9);
+            let mut reader = BitReader::default();
+            let mut cursor = 0;
+            assert_eq!(
+                code.decode(&mut reader, &bits.into_bytes(), &mut cursor),
+                Some(symbol)
+            );
+            assert_eq!(cursor, 2);
+        }
     }
 
     #[test]

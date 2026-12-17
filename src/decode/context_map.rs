@@ -1,5 +1,5 @@
 use super::bit_reader::BitReader;
-use super::prefix_code::{PrefixCode, PrefixSymbolDecoder};
+use super::prefix_code::PrefixCode;
 use super::prefix_code_decoder::{PrefixCodeDecoder, PrefixCodeDecoderError};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -22,7 +22,6 @@ pub(super) struct ContextMapDecoder {
     rle_max: u8,
     prefix_decoder: Option<PrefixCodeDecoder>,
     prefix_code: Option<PrefixCode>,
-    symbol_decoder: PrefixSymbolDecoder,
     map: Vec<u8>,
 }
 
@@ -52,7 +51,6 @@ impl ContextMapDecoder {
             rle_max: 0,
             prefix_decoder: None,
             prefix_code: None,
-            symbol_decoder: PrefixSymbolDecoder::default(),
             map: Vec::with_capacity(size),
         }
     }
@@ -106,8 +104,7 @@ impl ContextMapDecoder {
                         .prefix_code
                         .as_ref()
                         .expect("context-map prefix code has been decoded");
-                    let Some(symbol) = code.decode(&mut self.symbol_decoder, reader, input, cursor)
-                    else {
+                    let Some(symbol) = code.decode(reader, input, cursor) else {
                         return Ok(None);
                     };
 

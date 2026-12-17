@@ -7,7 +7,6 @@ use super::context::LiteralContextMode;
 use super::dictionary::{self, DictionaryError};
 use super::distance::{DistanceDecoder, DistanceError, RecentDistances};
 use super::history::{History, HistoryError};
-use super::prefix_code::PrefixSymbolDecoder;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum CompressedStatus {
@@ -55,9 +54,6 @@ pub(super) struct CompressedBlock {
     literal_blocks: BlockState,
     command_blocks: BlockState,
     distance_blocks: BlockState,
-    literal_symbol: PrefixSymbolDecoder,
-    command_symbol: PrefixSymbolDecoder,
-    distance_symbol: PrefixSymbolDecoder,
     command_decoder: Option<CommandDecoder>,
     distance_decoder: Option<DistanceDecoder>,
     dictionary_output: Option<DictionaryOutput>,
@@ -102,9 +98,6 @@ impl CompressedBlock {
             distance_blocks: BlockState::new(&header.distance_partition),
             header,
             trees,
-            literal_symbol: PrefixSymbolDecoder::default(),
-            command_symbol: PrefixSymbolDecoder::default(),
-            distance_symbol: PrefixSymbolDecoder::default(),
             command_decoder: None,
             distance_decoder: None,
             dictionary_output: None,
@@ -141,9 +134,7 @@ impl CompressedBlock {
                         return Ok(progress(output_cursor, CompressedStatus::NeedInput));
                     };
                     let tree = &self.trees.command[usize::from(block_type)];
-                    let Some(symbol) =
-                        tree.decode(&mut self.command_symbol, reader, input, input_cursor)
-                    else {
+                    let Some(symbol) = tree.decode(reader, input, input_cursor) else {
                         return Ok(progress(output_cursor, CompressedStatus::NeedInput));
                     };
                     self.command_blocks
@@ -207,9 +198,7 @@ impl CompressedBlock {
                     let map_index = usize::from(block_type) * 64 + usize::from(context);
                     let tree_index = usize::from(self.header.literal_context_map[map_index]);
                     let tree = &self.trees.literal[tree_index];
-                    let Some(literal) =
-                        tree.decode(&mut self.literal_symbol, reader, input, input_cursor)
-                    else {
+                    let Some(literal) = tree.decode(reader, input, input_cursor) else {
                         return Ok(progress(output_cursor, CompressedStatus::NeedInput));
                     };
 
@@ -239,9 +228,7 @@ impl CompressedBlock {
                     let map_index = usize::from(block_type) * 4 + usize::from(context);
                     let tree_index = usize::from(self.header.distance_context_map[map_index]);
                     let tree = &self.trees.distance[tree_index];
-                    let Some(symbol) =
-                        tree.decode(&mut self.distance_symbol, reader, input, input_cursor)
-                    else {
+                    let Some(symbol) = tree.decode(reader, input, input_cursor) else {
                         return Ok(progress(output_cursor, CompressedStatus::NeedInput));
                     };
                     self.distance_blocks

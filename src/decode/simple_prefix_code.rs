@@ -127,7 +127,6 @@ impl SimplePrefixCodeDecoder {
 mod tests {
     use super::{SimplePrefixCodeDecoder, SimplePrefixCodeError};
     use crate::decode::bit_reader::BitReader;
-    use crate::decode::prefix_code::PrefixSymbolDecoder;
 
     #[derive(Default)]
     struct Bits {
@@ -173,11 +172,7 @@ mod tests {
             .unwrap()
             .unwrap();
 
-        let mut symbol_state = PrefixSymbolDecoder::default();
-        assert_eq!(
-            code.decode(&mut symbol_state, &mut reader, &[], &mut cursor,),
-            Some(5)
-        );
+        assert_eq!(code.decode(&mut reader, &[], &mut cursor,), Some(5));
     }
 
     #[test]
@@ -207,16 +202,10 @@ mod tests {
         let encoded = encoded.into_bytes();
         let mut data_reader = BitReader::default();
         let mut data_cursor = 0;
-        let mut symbol_state = PrefixSymbolDecoder::default();
 
         for expected in [3, 0, 1, 2] {
             assert_eq!(
-                code.decode(
-                    &mut symbol_state,
-                    &mut data_reader,
-                    &encoded,
-                    &mut data_cursor,
-                ),
+                code.decode(&mut data_reader, &encoded, &mut data_cursor,),
                 Some(expected)
             );
         }

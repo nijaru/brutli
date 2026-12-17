@@ -1,13 +1,11 @@
 use super::bit_reader::BitReader;
 use super::block_partition::{BlockLengthDecoder, BlockPartition};
-use super::prefix_code::PrefixSymbolDecoder;
 
 #[derive(Debug)]
 pub(super) struct BlockState {
     current_type: u16,
     previous_types: [u16; 2],
     remaining: Option<usize>,
-    type_decoder: PrefixSymbolDecoder,
     length_decoder: BlockLengthDecoder,
     switch_pending: bool,
 }
@@ -18,7 +16,6 @@ impl BlockState {
             current_type: 0,
             previous_types: [1, 0],
             remaining: partition.first_length,
-            type_decoder: PrefixSymbolDecoder::default(),
             length_decoder: BlockLengthDecoder::default(),
             switch_pending: false,
         }
@@ -44,7 +41,7 @@ impl BlockState {
                 .type_code
                 .as_ref()
                 .expect("multi-type partition has a block-type code");
-            let symbol = type_code.decode(&mut self.type_decoder, reader, input, cursor)?;
+            let symbol = type_code.decode(reader, input, cursor)?;
             self.current_type = resolve_type(symbol, partition.num_types, self.previous_types);
             self.previous_types = [self.previous_types[1], self.current_type];
             self.switch_pending = true;

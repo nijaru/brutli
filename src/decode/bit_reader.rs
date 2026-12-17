@@ -15,6 +15,19 @@ impl BitReader {
     /// 64-bit staging buffer.
     const MAX_READ_BITS: u32 = 56;
 
+    /// Look ahead without claiming bytes that might follow the stream.
+    /// Missing high bits are zero; the caller must consume the actual code
+    /// with `read_bits` to verify it is present.
+    #[inline]
+    pub(super) fn peek16(&self, input: &[u8]) -> u16 {
+        let next = match input {
+            [lo, hi, ..] => u16::from_le_bytes([*lo, *hi]),
+            [lo] => u16::from(*lo),
+            [] => 0,
+        };
+        (self.buffer | (u64::from(next) << self.buffered)) as u16
+    }
+
     /// Reads `count` bits in Brotli's least-significant-bit-first order.
     ///
     /// `cursor` is advanced for each input byte transferred into the internal

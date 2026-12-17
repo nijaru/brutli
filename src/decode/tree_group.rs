@@ -53,7 +53,6 @@ impl TreeGroupDecoder {
 mod tests {
     use super::TreeGroupDecoder;
     use crate::decode::bit_reader::BitReader;
-    use crate::decode::prefix_code::PrefixSymbolDecoder;
 
     #[derive(Default)]
     struct Bits {
@@ -101,14 +100,13 @@ mod tests {
 
         assert_eq!(trees.len(), 2);
 
-        let mut symbol_state = PrefixSymbolDecoder::default();
         let mut no_input_cursor = 0;
         assert_eq!(
-            trees[0].decode(&mut symbol_state, &mut reader, &[], &mut no_input_cursor),
+            trees[0].decode(&mut reader, &[], &mut no_input_cursor),
             Some(3)
         );
         assert_eq!(
-            trees[1].decode(&mut symbol_state, &mut reader, &[], &mut no_input_cursor),
+            trees[1].decode(&mut reader, &[], &mut no_input_cursor),
             Some(5)
         );
     }
