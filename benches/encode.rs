@@ -15,10 +15,9 @@ struct Case {
 
 impl Case {
     fn new(source: Vec<u8>) -> Self {
-        let brutli = brutli::compress(&source);
-        validate(&source, &brutli, "Brutli");
-
         for quality in [1, 5] {
+            let brutli = brutli::compress_with_quality(&source, quality as u8).unwrap();
+            validate(&source, &brutli, "Brutli");
             let rust = rust_brotli_compress(&source, quality);
             validate(&source, &rust, "rust-brotli");
         }
@@ -152,33 +151,20 @@ fn validate(source: &[u8], compressed: &[u8], encoder: &str) {
 }
 
 fn print_ratio(name: &str, case: &Case) {
-    let brutli = brutli::compress(&case.source);
-    let rust_q1 = rust_brotli_compress(&case.source, 1);
-    let rust_q5 = rust_brotli_compress(&case.source, 5);
-
-    #[cfg(feature = "current-google-reference")]
-    {
-        let google_q1 = google_brotli_compress(&case.source, 1);
-        let google_q5 = google_brotli_compress(&case.source, 5);
-        println!(
-            "ratio {name}: source={} brutli={} rust_q1={} rust_q5={} google_q1={} google_q5={}",
-            case.source.len(),
+    for quality in [1, 5] {
+        let source = &case.source;
+        let brutli = brutli::compress_with_quality(source, quality as u8).unwrap();
+        let rust = rust_brotli_compress(source, quality);
+        print!(
+            "bytes {name} q{quality}: source={} brutli={} rust={}",
+            source.len(),
             brutli.len(),
-            rust_q1.len(),
-            rust_q5.len(),
-            google_q1.len(),
-            google_q5.len(),
+            rust.len(),
         );
+        #[cfg(feature = "current-google-reference")]
+        print!(" google={}", google_brotli_compress(source, quality).len());
+        println!();
     }
-
-    #[cfg(not(feature = "current-google-reference"))]
-    println!(
-        "ratio {name}: source={} brutli={} rust_q1={} rust_q5={}",
-        case.source.len(),
-        brutli.len(),
-        rust_q1.len(),
-        rust_q5.len(),
-    );
 }
 
 fn rust_brotli_compress(source: &[u8], quality: u32) -> Vec<u8> {
@@ -247,10 +233,13 @@ mod current_google {
     }
 }
 
-fn bench_brutli(bencher: divan::Bencher<'_, '_>, case: &'static Case) {
+fn bench_brutli(bencher: divan::Bencher<'_, '_>, case: &'static Case, quality: u8) {
     bencher
         .counter(BytesCount::new(case.source.len()))
-        .bench(|| brutli::compress(divan::black_box(case.source.as_slice())));
+        .bench(|| {
+            brutli::compress_with_quality(divan::black_box(case.source.as_slice()), quality)
+                .unwrap()
+        });
 }
 
 fn bench_rust_brotli(bencher: divan::Bencher<'_, '_>, case: &'static Case, quality: u32) {
@@ -272,8 +261,13 @@ macro_rules! encode_benches {
             use super::*;
 
             #[divan::bench]
-            fn brutli(bencher: divan::Bencher<'_, '_>) {
-                bench_brutli(bencher, &$case);
+            fn brutli_q1(bencher: divan::Bencher<'_, '_>) {
+                bench_brutli(bencher, &$case, 1);
+            }
+
+            #[divan::bench]
+            fn brutli_q5(bencher: divan::Bencher<'_, '_>) {
+                bench_brutli(bencher, &$case, 5);
             }
 
             #[divan::bench]
