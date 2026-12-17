@@ -36,12 +36,10 @@ impl From<ContextMapError> for CompressedHeaderError {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub(super) struct CompressedHeaderDecoder {
     state: State,
     count_decoder: VarLenUint8Decoder,
-    partition_decoder: Option<BlockPartitionDecoder>,
-    context_map_decoder: Option<ContextMapDecoder>,
     literal_partition: Option<BlockPartition>,
     command_partition: Option<BlockPartition>,
     distance_partition: Option<BlockPartition>,
@@ -58,40 +56,19 @@ pub(super) struct CompressedHeaderDecoder {
 enum State {
     #[default]
     LiteralTypeCount,
-    LiteralPartition,
+    LiteralPartition(BlockPartitionDecoder),
     CommandTypeCount,
-    CommandPartition,
+    CommandPartition(BlockPartitionDecoder),
     DistanceTypeCount,
-    DistancePartition,
+    DistancePartition(BlockPartitionDecoder),
     DistancePostfix,
     DirectDistance,
     ContextModes,
     LiteralTreeCount,
-    LiteralContextMap,
+    LiteralContextMap(ContextMapDecoder),
     DistanceTreeCount,
-    DistanceContextMap,
+    DistanceContextMap(ContextMapDecoder),
     Done,
-}
-
-impl Default for CompressedHeaderDecoder {
-    fn default() -> Self {
-        Self {
-            state: State::LiteralTypeCount,
-            count_decoder: VarLenUint8Decoder::default(),
-            partition_decoder: None,
-            context_map_decoder: None,
-            literal_partition: None,
-            command_partition: None,
-            distance_partition: None,
-            distance_postfix_bits: 0,
-            num_direct_distance_codes: 0,
-            literal_context_modes: Vec::new(),
-            num_literal_trees: 0,
-            literal_context_map: Vec::new(),
-            num_distance_trees: 0,
-            distance_context_map: Vec::new(),
-        }
-    }
 }
 
 impl CompressedHeaderDecoder {
@@ -102,67 +79,50 @@ impl CompressedHeaderDecoder {
         cursor: &mut usize,
     ) -> Result<Option<CompressedHeader>, CompressedHeaderError> {
         loop {
-            match self.state {
+            match &mut self.state {
                 State::LiteralTypeCount => {
                     let Some(encoded) = self.count_decoder.decode(reader, input, cursor) else {
                         return Ok(None);
                     };
                     let count = u16::from(encoded) + 1;
-                    self.partition_decoder = Some(BlockPartitionDecoder::new(count));
-                    self.state = State::LiteralPartition;
+                    self.state = State::LiteralPartition(BlockPartitionDecoder::new(count));
                 }
-                State::LiteralPartition => {
-                    let decoder = self
-                        .partition_decoder
-                        .as_mut()
-                        .expect("literal partition decoder is initialized");
+                State::LiteralPartition(decoder) => {
                     let Some(partition) = decoder.decode(reader, input, cursor)? else {
                         return Ok(None);
                     };
                     self.literal_context_modes
                         .reserve_exact(usize::from(partition.num_types));
                     self.literal_partition = Some(partition);
-                    self.partition_decoder = None;
                     self.state = State::CommandTypeCount;
                 }
                 State::CommandTypeCount => {
                     let Some(encoded) = self.count_decoder.decode(reader, input, cursor) else {
                         return Ok(None);
                     };
-                    self.partition_decoder =
-                        Some(BlockPartitionDecoder::new(u16::from(encoded) + 1));
-                    self.state = State::CommandPartition;
+                    self.state =
+                        State::CommandPartition(BlockPartitionDecoder::new(u16::from(encoded) + 1));
                 }
-                State::CommandPartition => {
-                    let decoder = self
-                        .partition_decoder
-                        .as_mut()
-                        .expect("command partition decoder is initialized");
+                State::CommandPartition(decoder) => {
                     let Some(partition) = decoder.decode(reader, input, cursor)? else {
                         return Ok(None);
                     };
                     self.command_partition = Some(partition);
-                    self.partition_decoder = None;
                     self.state = State::DistanceTypeCount;
                 }
                 State::DistanceTypeCount => {
                     let Some(encoded) = self.count_decoder.decode(reader, input, cursor) else {
                         return Ok(None);
                     };
-                    self.partition_decoder =
-                        Some(BlockPartitionDecoder::new(u16::from(encoded) + 1));
-                    self.state = State::DistancePartition;
+                    self.state = State::DistancePartition(BlockPartitionDecoder::new(
+                        u16::from(encoded) + 1,
+                    ));
                 }
-                State::DistancePartition => {
-                    let decoder = self
-                        .partition_decoder
-                        .as_mut()
-                        .expect("distance partition decoder is initialized");
+                State::DistancePartition(decoder) => {
                     let Some(partition) = decoder.decode(reader, input, cursor)? else {
                         return Ok(None);
                     };
                     self.distance_partition = Some(partition);
-                    self.partition_decoder = None;
                     self.state = State::DistancePostfix;
                 }
                 State::DistancePostfix => {
@@ -210,21 +170,17 @@ impl CompressedHeaderDecoder {
                         self.literal_context_map = vec![0; map_size];
                         self.state = State::DistanceTreeCount;
                     } else {
-                        self.context_map_decoder =
-                            Some(ContextMapDecoder::new(map_size, self.num_literal_trees));
-                        self.state = State::LiteralContextMap;
+                        self.state = State::LiteralContextMap(ContextMapDecoder::new(
+                            map_size,
+                            self.num_literal_trees,
+                        ));
                     }
                 }
-                State::LiteralContextMap => {
-                    let decoder = self
-                        .context_map_decoder
-                        .as_mut()
-                        .expect("literal context-map decoder is initialized");
+                State::LiteralContextMap(decoder) => {
                     let Some(map) = decoder.decode(reader, input, cursor)? else {
                         return Ok(None);
                     };
                     self.literal_context_map = map;
-                    self.context_map_decoder = None;
                     self.state = State::DistanceTreeCount;
                 }
                 State::DistanceTreeCount => {
@@ -243,20 +199,16 @@ impl CompressedHeaderDecoder {
                         self.state = State::Done;
                         return Ok(Some(self.finish()));
                     }
-                    self.context_map_decoder =
-                        Some(ContextMapDecoder::new(map_size, self.num_distance_trees));
-                    self.state = State::DistanceContextMap;
+                    self.state = State::DistanceContextMap(ContextMapDecoder::new(
+                        map_size,
+                        self.num_distance_trees,
+                    ));
                 }
-                State::DistanceContextMap => {
-                    let decoder = self
-                        .context_map_decoder
-                        .as_mut()
-                        .expect("distance context-map decoder is initialized");
+                State::DistanceContextMap(decoder) => {
                     let Some(map) = decoder.decode(reader, input, cursor)? else {
                         return Ok(None);
                     };
                     self.distance_context_map = map;
-                    self.context_map_decoder = None;
                     self.state = State::Done;
                     return Ok(Some(self.finish()));
                 }

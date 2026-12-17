@@ -31,17 +31,15 @@ impl From<CompressedBlockError> for CompressedMetaBlockError {
 pub(super) struct CompressedMetaBlockDecoder {
     length: usize,
     state: State,
-    header_decoder: CompressedHeaderDecoder,
-    header: Option<CompressedHeader>,
-    trees_decoder: Option<CompressedTreesDecoder>,
-    block: Option<CompressedBlock>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+// Header parsing, tree construction and execution never overlap. Keep only
+// the active phase's storage, including across incremental calls.
+#[derive(Debug)]
 enum State {
-    Header,
-    Trees,
-    Data,
+    Header(CompressedHeaderDecoder),
+    Trees(CompressedHeader, CompressedTreesDecoder),
+    Data(CompressedBlock),
     Done,
 }
 
@@ -50,11 +48,7 @@ impl CompressedMetaBlockDecoder {
         assert!(length != 0);
         Self {
             length,
-            state: State::Header,
-            header_decoder: CompressedHeaderDecoder::default(),
-            header: None,
-            trees_decoder: None,
-            block: None,
+            state: State::Header(CompressedHeaderDecoder::default()),
         }
     }
 
@@ -67,24 +61,18 @@ impl CompressedMetaBlockDecoder {
         recent_distances: &mut RecentDistances,
     ) -> Result<CompressedProgress, CompressedMetaBlockError> {
         loop {
-            match self.state {
-                State::Header => {
-                    let Some(header) = self.header_decoder.decode(reader, input, input_cursor)?
-                    else {
+            match &mut self.state {
+                State::Header(decoder) => {
+                    let Some(header) = decoder.decode(reader, input, input_cursor)? else {
                         return Ok(CompressedProgress {
                             produced: 0,
                             status: CompressedStatus::NeedInput,
                         });
                     };
-                    self.trees_decoder = Some(CompressedTreesDecoder::new(&header));
-                    self.header = Some(header);
-                    self.state = State::Trees;
+                    let trees = CompressedTreesDecoder::new(&header);
+                    self.state = State::Trees(header, trees);
                 }
-                State::Trees => {
-                    let decoder = self
-                        .trees_decoder
-                        .as_mut()
-                        .expect("tree decoder is initialized after compressed header");
+                State::Trees(_, decoder) => {
                     let Some(trees) = decoder
                         .decode(reader, input, input_cursor)
                         .map_err(CompressedMetaBlockError::Trees)?
@@ -94,19 +82,13 @@ impl CompressedMetaBlockDecoder {
                             status: CompressedStatus::NeedInput,
                         });
                     };
-                    let header = self
-                        .header
-                        .take()
-                        .expect("compressed header is retained until trees are decoded");
-                    self.trees_decoder = None;
-                    self.block = Some(CompressedBlock::new(header, trees, self.length));
-                    self.state = State::Data;
+                    let State::Trees(header, _) = core::mem::replace(&mut self.state, State::Done)
+                    else {
+                        unreachable!()
+                    };
+                    self.state = State::Data(CompressedBlock::new(header, trees, self.length));
                 }
-                State::Data => {
-                    let block = self
-                        .block
-                        .as_mut()
-                        .expect("compressed block is initialized after its trees");
+                State::Data(block) => {
                     let progress =
                         block.run(reader, input, input_cursor, output, recent_distances)?;
                     if progress.status == CompressedStatus::Done {

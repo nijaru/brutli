@@ -33,38 +33,27 @@ impl BlockPartition {
 pub(super) struct BlockPartitionDecoder {
     num_types: u16,
     state: State,
-    type_decoder: Option<PrefixCodeDecoder>,
-    length_decoder: Option<PrefixCodeDecoder>,
-    type_code: Option<PrefixCode>,
-    length_code: Option<PrefixCode>,
-    block_length: BlockLengthDecoder,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 enum State {
-    #[default]
-    TypeCode,
-    LengthCode,
-    FirstLength,
+    Single,
+    TypeCode(PrefixCodeDecoder),
+    LengthCode(PrefixCode, PrefixCodeDecoder),
+    FirstLength(PrefixCode, PrefixCode, BlockLengthDecoder),
     Done,
 }
 
 impl BlockPartitionDecoder {
     pub(super) fn new(num_types: u16) -> Self {
         assert!(num_types != 0);
-        let multiple = num_types > 1;
         Self {
             num_types,
-            state: if multiple {
-                State::TypeCode
+            state: if num_types == 1 {
+                State::Single
             } else {
-                State::Done
+                State::TypeCode(PrefixCodeDecoder::new(num_types + 2))
             },
-            type_decoder: multiple.then(|| PrefixCodeDecoder::new(num_types + 2)),
-            length_decoder: multiple.then(|| PrefixCodeDecoder::new(26)),
-            type_code: None,
-            length_code: None,
-            block_length: BlockLengthDecoder::default(),
         }
     }
 
@@ -74,49 +63,39 @@ impl BlockPartitionDecoder {
         input: &[u8],
         cursor: &mut usize,
     ) -> Result<Option<BlockPartition>, PrefixCodeDecoderError> {
-        if self.num_types == 1 {
-            return Ok(Some(BlockPartition::single()));
-        }
-
         loop {
-            match self.state {
-                State::TypeCode => {
-                    let decoder = self
-                        .type_decoder
-                        .as_mut()
-                        .expect("multi-type partition has a type-code decoder");
+            match &mut self.state {
+                State::Single => return Ok(Some(BlockPartition::single())),
+                State::TypeCode(decoder) => {
                     let Some(code) = decoder.decode(reader, input, cursor)? else {
                         return Ok(None);
                     };
-                    self.type_code = Some(code);
-                    self.state = State::LengthCode;
+                    self.state = State::LengthCode(code, PrefixCodeDecoder::new(26));
                 }
-                State::LengthCode => {
-                    let decoder = self
-                        .length_decoder
-                        .as_mut()
-                        .expect("multi-type partition has a length-code decoder");
+                State::LengthCode(_, decoder) => {
                     let Some(code) = decoder.decode(reader, input, cursor)? else {
                         return Ok(None);
                     };
-                    self.length_code = Some(code);
-                    self.state = State::FirstLength;
-                }
-                State::FirstLength => {
-                    let code = self
-                        .length_code
-                        .as_ref()
-                        .expect("length prefix code is decoded before its first value");
-                    let Some(first_length) = self.block_length.decode(code, reader, input, cursor)
+                    let State::LengthCode(type_code, _) =
+                        core::mem::replace(&mut self.state, State::Done)
                     else {
+                        unreachable!()
+                    };
+                    self.state = State::FirstLength(type_code, code, BlockLengthDecoder::default());
+                }
+                State::FirstLength(_, code, decoder) => {
+                    let Some(first_length) = decoder.decode(code, reader, input, cursor) else {
                         return Ok(None);
                     };
-
-                    self.state = State::Done;
+                    let State::FirstLength(type_code, length_code, _) =
+                        core::mem::replace(&mut self.state, State::Done)
+                    else {
+                        unreachable!()
+                    };
                     return Ok(Some(BlockPartition {
                         num_types: self.num_types,
-                        type_code: self.type_code.take(),
-                        length_code: self.length_code.take(),
+                        type_code: Some(type_code),
+                        length_code: Some(length_code),
                         first_length: Some(first_length),
                     }));
                 }
