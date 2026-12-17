@@ -1,6 +1,6 @@
 # brutli
 
-Brutli is a native Rust implementation of RFC 7932 with no runtime dependencies.
+Brutli is a native Rust implementation of RFC 7932.
 The [design goal](DESIGN.md) is to compete with the fastest Brotli decoders
 and compress to fewer bytes at comparable speeds.
 

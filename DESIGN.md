@@ -41,6 +41,18 @@ When an encoder discards a candidate, only state the decoder can reconstruct
 from the chosen representation may carry forward. For example, storing a block
 preserves its bytes for later matches but must undo speculative distance updates.
 
+## Dependencies and SIMD
+
+Brutli owns the codec algorithms. Use crates when their benefits in correctness,
+performance or maintainability justify their build time, binary size, transitive
+dependencies and platform requirements. Keep implementation choices out of the
+public API.
+
+For SIMD on stable Rust, try [`fearless_simd`](https://docs.rs/fearless_simd/)
+first. Compare it with optimized scalar Rust on the target CPUs. Use
+architecture-specific intrinsics when a measured advantage justifies maintaining
+separate implementations.
+
 ## Evidence required for optimization
 
 Start with safe Rust and keep the public API safe. Use profiles to justify
