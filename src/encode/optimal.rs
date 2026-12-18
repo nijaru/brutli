@@ -14,8 +14,20 @@ use super::match_length;
 // Bound the predecessor graph independently of WBITS and the metablock size.
 const HORIZON: usize = 1 << 18;
 const BIT: i64 = 256;
-const LENGTH_BITS: u32 = 19;
-const LENGTH_MASK: u32 = (1 << LENGTH_BITS) - 1;
+const LENGTH_BITS: u32 = 18;
+const LENGTH_MASK: u64 = (1 << LENGTH_BITS) - 1;
+const LENGTH_CODE_BITS: u32 = 5;
+// Longest local match (tree, dictionary, or recent probe) before the short
+// scan's rare long match path. Literal prefix costs stay in a ring covering
+// this lookahead rather than a full-horizon array.
+const LITERAL_LOOKAHEAD: usize = 128;
+const LITERAL_RING: usize = 256;
+const LITERAL_RING_MASK: usize = LITERAL_RING - 1;
+const DISTANCE_CODE_BITS: u32 = 25;
+const PREVIOUS_BITS: u32 = 18;
+const PREVIOUS_MASK: u64 = (1 << PREVIOUS_BITS) - 1;
+const RECENT_BITS: u32 = 24;
+const RECENT_MASK: u32 = (1 << RECENT_BITS) - 1;
 
 pub(super) struct Costs {
     literals: Vec<i64>,
@@ -70,56 +82,215 @@ struct Node {
     // Cost relative to encoding the prefix as literals. An insert advances
     // both costs equally, so the best starting points survive long gaps.
     cost: i64,
-    previous: u32,
-    distance: u32,
-    distance_code: u32,
-    // Copy length in the low bits; zero means the copy length is also the
-    // length code, otherwise this stores a dictionary length code.
-    length_and_code: u32,
-    recent: [u32; 4],
+    // Low 18 bits: previous endpoint in this horizon; bit 18: dictionary
+    // copy flag; remaining bits: code/length/length-code union.
+    meta: u64,
+    // Four recent distances packed as 24-bit values.
+    recent: [u32; 3],
 }
 
 impl Node {
     const EMPTY: Self = Self {
         cost: i64::MAX,
-        previous: 0,
-        distance: 0,
-        distance_code: 0,
-        length_and_code: 0,
-        recent: [0; 4],
+        meta: 0,
+        recent: [0; 3],
     };
+
+    #[inline(always)]
+    fn new_lz_packed(
+        cost: i64,
+        previous: u32,
+        distance_code: u32,
+        length: usize,
+        recent: [u32; 3],
+    ) -> Self {
+        debug_assert!(previous < 1 << PREVIOUS_BITS);
+        debug_assert!((2..=(1 << LENGTH_BITS) + 1).contains(&length));
+        debug_assert!(distance_code < 1 << 24);
+        let payload = u64::from(distance_code) | (((length - 2) as u64) << 24);
+        let meta = u64::from(previous) | (payload << 19);
+        Self { cost, meta, recent }
+    }
+
+    #[inline(always)]
+    fn new_dictionary_packed(
+        cost: i64,
+        previous: u32,
+        distance_code: u32,
+        length: usize,
+        length_code: usize,
+        recent: [u32; 3],
+    ) -> Self {
+        debug_assert!(previous < 1 << PREVIOUS_BITS);
+        debug_assert!(distance_code < 1 << DISTANCE_CODE_BITS);
+        debug_assert!((4..=37).contains(&length));
+        debug_assert!((4..=24).contains(&length_code));
+        let payload = u64::from(distance_code)
+            | (((length - 4) as u64) << 25)
+            | (((length_code - 4) as u64) << 31);
+        debug_assert!(payload < 1 << 42);
+        let meta = u64::from(previous) | (1 << PREVIOUS_BITS) | (payload << 19);
+        Self { cost, meta, recent }
+    }
+
+    #[inline(always)]
+    fn previous(self) -> u32 {
+        (self.meta & PREVIOUS_MASK) as u32
+    }
+
+    #[inline(always)]
+    fn is_dictionary(self) -> bool {
+        (self.meta >> PREVIOUS_BITS) & 1 != 0
+    }
+
+    #[inline(always)]
+    fn distance_code(self) -> u32 {
+        let payload = self.meta >> 19;
+        if self.is_dictionary() {
+            (payload & ((1 << DISTANCE_CODE_BITS) - 1)) as u32
+        } else {
+            (payload & ((1 << 24) - 1)) as u32
+        }
+    }
+
+    #[inline(always)]
+    fn copy_length(self) -> usize {
+        let payload = self.meta >> 19;
+        if self.is_dictionary() {
+            (((payload >> 25) & 0x3f) as usize) + 4
+        } else {
+            (((payload >> 24) & LENGTH_MASK) as usize) + 2
+        }
+    }
+
+    #[inline(always)]
+    fn length_code(self) -> usize {
+        let payload = self.meta >> 19;
+        if self.is_dictionary() {
+            (((payload >> 31) & 0x1f) as usize) + 4
+        } else {
+            0
+        }
+    }
+
+    #[inline(always)]
+    fn recent(self) -> [u32; 4] {
+        unpack_recent(self.recent)
+    }
+}
+
+#[inline(always)]
+fn pack_recent(recent: [u32; 4]) -> [u32; 3] {
+    debug_assert!(recent.iter().all(|&distance| distance <= RECENT_MASK));
+    [
+        recent[0] | (recent[1] << RECENT_BITS),
+        (recent[1] >> (32 - RECENT_BITS)) | (recent[2] << (2 * RECENT_BITS - 32)),
+        (recent[2] >> (2 * 32 - 2 * RECENT_BITS)) | (recent[3] << (3 * RECENT_BITS - 64)),
+    ]
+}
+
+#[inline(always)]
+fn unpack_recent(words: [u32; 3]) -> [u32; 4] {
+    [
+        words[0] & RECENT_MASK,
+        (words[0] >> RECENT_BITS) | ((words[1] & 0xffff) << (32 - RECENT_BITS)),
+        (words[1] >> (2 * RECENT_BITS - 32)) | ((words[2] & 0xff) << (64 - 2 * RECENT_BITS)),
+        words[2] >> (3 * RECENT_BITS - 64),
+    ]
+}
+
+#[inline(always)]
+fn push_recent(words: [u32; 3], distance: u32) -> [u32; 3] {
+    debug_assert!(distance <= RECENT_MASK);
+    [
+        distance | ((words[0] & 0xff) << 24),
+        ((words[0] >> 8) & 0xffff) | (((words[0] >> 24) | ((words[1] & 0xff) << 8)) << 16),
+        ((words[1] >> 8) & 0xff) | (((words[1] >> 16) | ((words[2] & 0xff) << 16)) << 8),
+    ]
 }
 
 struct Search<'a> {
     config: EncoderConfig,
     costs: &'a Costs,
+    input: &'a [u8],
+    base: usize,
+    length: usize,
     nodes: Vec<Node>,
-    literal_cost: Vec<i32>,
+    literal_prefix: [i64; LITERAL_RING],
+    literal_computed: usize,
+    literal_cost: i64,
 }
 
 impl Search<'_> {
-    fn reset(&mut self, input: &[u8], base: usize, length: usize, recent: [usize; 4]) {
-        let bytes = &input[base..base + length];
+    fn reset(&mut self, base: usize, length: usize, recent: [usize; 4]) {
+        self.base = base;
+        self.length = length;
         self.nodes.clear();
-        self.nodes.resize(bytes.len() + 1, Node::EMPTY);
+        self.nodes.resize(length + 1, Node::EMPTY);
         self.nodes[0] = Node {
             cost: 0,
-            recent: recent.map(|d| d as u32),
-            ..Node::EMPTY
+            meta: 0,
+            recent: pack_recent(recent.map(|d| d as u32)),
         };
-        self.literal_cost.clear();
-        let mut cumulative = 0_i64;
-        self.literal_cost.push(0);
-        for (i, &byte) in bytes.iter().enumerate() {
-            let tree = self.costs.contexts.as_ref().map_or(0, |map| {
-                usize::from(
-                    map[super::literal_context_id(input, base + i, self.costs.context_mode)],
-                )
-            });
-            cumulative += self.costs.literals[tree * 256 + usize::from(byte)];
-            self.literal_cost
-                .push(i32::try_from(cumulative).expect("horizon literal cost fits i32"));
+        self.literal_prefix = [0; LITERAL_RING];
+        self.literal_computed = 0;
+        self.literal_cost = 0;
+    }
+
+    #[inline(always)]
+    fn literal_price(&self, index: usize) -> i64 {
+        let position = self.base + index;
+        let tree = self.costs.contexts.as_ref().map_or(0, |map| {
+            usize::from(
+                map[super::literal_context_id(self.input, position, self.costs.context_mode)],
+            )
+        });
+        self.costs.literals[tree * 256 + usize::from(self.input[position])]
+    }
+
+    fn ensure_literal_prefix(&mut self, end: usize) {
+        let end = end.min(self.length);
+        if self.literal_computed >= end {
+            return;
         }
+        let input = self.input;
+        let base = self.base;
+        let costs = self.costs;
+        let ring = &mut self.literal_prefix;
+        let mut cost = self.literal_cost;
+        let mut computed = self.literal_computed;
+        while computed < end {
+            let position = base + computed;
+            let tree = costs.contexts.as_ref().map_or(0, |map| {
+                usize::from(map[super::literal_context_id(input, position, costs.context_mode)])
+            });
+            cost += costs.literals[tree * 256 + usize::from(input[position])];
+            computed += 1;
+            ring[computed & LITERAL_RING_MASK] = cost;
+        }
+        self.literal_computed = computed;
+        self.literal_cost = cost;
+    }
+
+    #[inline(always)]
+    fn literal_prefix_at(&self, index: usize) -> i64 {
+        debug_assert!(index <= self.literal_computed);
+        debug_assert!(self.literal_computed - index < LITERAL_RING);
+        self.literal_prefix[index & LITERAL_RING_MASK]
+    }
+
+    #[inline(always)]
+    fn literal_delta(&self, start: usize, end: usize) -> i64 {
+        if end <= self.literal_computed {
+            return self.literal_prefix_at(end) - self.literal_prefix_at(start);
+        }
+        // Only the short-match scan can produce a match beyond the local
+        // lookahead, and its caller then advances past the whole match.
+        let mut cost = self.literal_prefix_at(self.literal_computed);
+        for index in self.literal_computed..end {
+            cost += self.literal_price(index);
+        }
+        cost - self.literal_prefix_at(start)
     }
 
     #[inline(always)]
@@ -132,13 +303,17 @@ impl Search<'_> {
         code: usize,
     ) {
         let end = pos + candidate.length;
-        debug_assert!(candidate.length < 1 << LENGTH_BITS && candidate.length_code < 1 << 8);
+        debug_assert!(
+            (2..=1 << LENGTH_BITS).contains(&candidate.length)
+                && candidate.length_code < 1 << LENGTH_CODE_BITS
+                && code < 1 << DISTANCE_CODE_BITS
+        );
         let copy_code = candidate.effective_length_code();
         let command = ExplicitCommand::for_insert_and_copy_code(insert, copy_code, code == 0);
         let mut cost = self.nodes[start].cost
             + self.costs.commands[usize::from(command.symbol)]
             + BIT * i64::from(command.extra_bit_count())
-            - i64::from(self.literal_cost[end] - self.literal_cost[pos]);
+            - self.literal_delta(pos, end);
         if command.requires_distance() {
             let dist = DistanceCode::for_code(
                 code,
@@ -153,17 +328,27 @@ impl Search<'_> {
         }
         let mut recent = self.nodes[start].recent;
         if code != 0 && candidate.length_code == 0 {
-            recent.copy_within(..3, 1);
-            recent[0] = candidate.distance as u32;
+            recent = push_recent(recent, candidate.distance as u32);
         }
-        self.nodes[end] = Node {
-            cost,
-            previous: start as u32,
-            distance: candidate.distance as u32,
-            distance_code: code as u32,
-            length_and_code: candidate.length as u32
-                | (candidate.length_code as u32) << LENGTH_BITS,
-            recent,
+        debug_assert_eq!(
+            if code >= 16 {
+                code - 15
+            } else {
+                (recent[0] & RECENT_MASK) as usize
+            },
+            candidate.distance
+        );
+        self.nodes[end] = if candidate.length_code == 0 {
+            Node::new_lz_packed(cost, start as u32, code as u32, candidate.length, recent)
+        } else {
+            Node::new_dictionary_packed(
+                cost,
+                start as u32,
+                code as u32,
+                candidate.length,
+                candidate.length_code,
+                recent,
+            )
         };
     }
 
@@ -182,11 +367,10 @@ impl Search<'_> {
         let max_length = candidate.length;
         let start_node = self.nodes[start];
         let base_cost = start_node.cost;
-        let base_literal = self.literal_cost[pos];
+        let base_literal = self.literal_prefix_at(pos);
         let mut recent = start_node.recent;
         if code != 0 {
-            recent.copy_within(..3, 1);
-            recent[0] = distance as u32;
+            recent = push_recent(recent, distance as u32);
         }
         let dist = DistanceCode::for_code(
             code,
@@ -201,21 +385,22 @@ impl Search<'_> {
             let mut cost = base_cost
                 + self.costs.commands[usize::from(command.symbol)]
                 + BIT * i64::from(command.extra_bit_count())
-                - i64::from(self.literal_cost[end] - base_literal);
+                - (self.literal_prefix_at(end) - base_literal);
             if command.requires_distance() {
                 cost += distance_cost;
             }
             if cost >= self.nodes[end].cost {
                 continue;
             }
-            self.nodes[end] = Node {
-                cost,
-                previous: start as u32,
-                distance: distance as u32,
-                distance_code: code as u32,
-                length_and_code: length as u32,
-                recent,
-            };
+            debug_assert_eq!(
+                if code >= 16 {
+                    code - 15
+                } else {
+                    (recent[0] & RECENT_MASK) as usize
+                },
+                distance
+            );
+            self.nodes[end] = Node::new_lz_packed(cost, start as u32, code as u32, length, recent);
         }
     }
 
@@ -241,19 +426,24 @@ impl Search<'_> {
         } else {
             base + end
         };
-        let recent = self.nodes[end].recent.map(|d| d as usize);
+        let recent = self.nodes[end].recent().map(|d| d as usize);
         while end != 0 {
             let node = self.nodes[end];
-            let from = node.previous as usize;
+            let from = node.previous() as usize;
             let insert_start = if from == 0 {
                 result.tail_start
             } else {
                 base + from
             };
-            let copy_length = (node.length_and_code & LENGTH_MASK) as usize;
-            let length_code = node.length_and_code >> LENGTH_BITS;
+            let copy_length = node.copy_length();
+            let length_code = node.length_code();
             let position = base + end - copy_length;
-            let distance = node.distance as usize;
+            let distance_code = node.distance_code();
+            let distance = if distance_code >= 16 {
+                (distance_code - 15) as usize
+            } else {
+                (node.recent[0] & RECENT_MASK) as usize
+            };
             result.commands.push(MatchCommand {
                 insert_start: insert_start as u32,
                 insert_length: (position - insert_start) as u32,
@@ -261,10 +451,10 @@ impl Search<'_> {
                 copy_length_code: if length_code == 0 {
                     copy_length as u32
                 } else {
-                    length_code
+                    length_code as u32
                 },
                 distance: distance as u32,
-                distance_code: node.distance_code,
+                distance_code,
             });
             end = from;
         }
@@ -306,7 +496,12 @@ pub(super) fn parse(
         config,
         costs,
         nodes: Vec::new(),
-        literal_cost: Vec::new(),
+        input,
+        base: 0,
+        length: 0,
+        literal_prefix: [0; LITERAL_RING],
+        literal_computed: 0,
+        literal_cost: 0,
     };
     let (width, short_scan) = match pass {
         Pass::Initial => (2, 16),
@@ -316,7 +511,7 @@ pub(super) fn parse(
 
     for base in (start..input.len()).step_by(HORIZON) {
         let length = (input.len() - base).min(HORIZON);
-        search.reset(input, base, length, recent);
+        search.reset(base, length, recent);
         let pending = base - result.tail_start;
         frontier.clear();
         let mut pos = 0;
@@ -332,6 +527,7 @@ pub(super) fn parse(
             let absolute = base + pos;
             let backward = absolute.min(window);
             let limit = length - pos;
+            search.ensure_literal_prefix(pos + LITERAL_LOOKAHEAD);
             let matches = tree.find_all_matches(
                 input,
                 absolute,
@@ -343,7 +539,7 @@ pub(super) fn parse(
             for &from in &frontier {
                 let insert = pos - from + if from == 0 { pending } else { 0 };
                 let mut cache = RecentDistances::default();
-                cache.restore(search.nodes[from].recent.map(|d| d as usize));
+                cache.restore(search.nodes[from].recent().map(|d| d as usize));
                 // Short codes can make a closer, shorter match cheaper than
                 // any of the length records returned by the binary tree.
                 // Spend the wider pass's extra probes on the cheapest path:
@@ -411,6 +607,121 @@ pub(super) fn parse(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn node_packing_roundtrips_lz_and_dictionary_fields() {
+        assert_eq!(std::mem::size_of::<Node>(), 32);
+        let recent = [0x00ff_fff0, 12_345, 4, 16];
+        let packed = pack_recent(recent);
+        let cases = [
+            (
+                Node::new_lz_packed(-123_456_789, 262_143, 0x00ff_ffff, 262_144, packed),
+                false,
+                -123_456_789,
+                262_143,
+                0x00ff_ffff,
+                262_144,
+                0,
+            ),
+            (
+                Node::new_lz_packed(42, 123, 9, 3, packed),
+                false,
+                42,
+                123,
+                9,
+                3,
+                0,
+            ),
+            (
+                Node::new_dictionary_packed(99, 456, 17_025_023, 37, 24, packed),
+                true,
+                99,
+                456,
+                17_025_023,
+                37,
+                24,
+            ),
+            (
+                Node::new_dictionary_packed(-7, 65_535, 16, 4, 4, packed),
+                true,
+                -7,
+                65_535,
+                16,
+                4,
+                4,
+            ),
+        ];
+        for (node, dictionary, cost, previous, code, length, length_code) in cases {
+            let stored_cost = node.cost;
+            assert_eq!(stored_cost, cost);
+            assert_eq!(node.previous(), previous);
+            assert_eq!(node.is_dictionary(), dictionary);
+            assert_eq!(node.distance_code(), code);
+            assert_eq!(node.copy_length(), length);
+            assert_eq!(node.length_code(), length_code);
+            assert_eq!(node.recent(), recent);
+        }
+    }
+
+    #[test]
+    fn packed_recent_push_matches_array_shift() {
+        let mut values = [4_u32, 11, 15, 16];
+        let mut packed = pack_recent(values);
+        for index in 0..256_u32 {
+            let distance = 1 + (index * 7919) % RECENT_MASK;
+            values.copy_within(..3, 1);
+            values[0] = distance;
+            packed = push_recent(packed, distance);
+            assert_eq!(unpack_recent(packed), values);
+        }
+        let max = RECENT_MASK;
+        let values = [1, max, 0x123456, 0xabcdef];
+        assert_eq!(
+            unpack_recent(push_recent(pack_recent(values), max)),
+            [max, values[0], values[1], values[2]]
+        );
+    }
+
+    #[test]
+    fn literal_cost_ring_matches_direct_sums_across_wraps_and_long_matches() {
+        let config = EncoderConfig::new(10, 11, crate::EncoderMode::Generic).unwrap();
+        let mut literals = vec![1_usize; 256];
+        for (symbol, count) in literals.iter_mut().enumerate() {
+            *count = symbol + 1;
+        }
+        let costs = Costs::new(&literals, &[1; 704], &[1; 64]);
+        let input: Vec<u8> = (0..700).map(|index| (index * 37 % 251) as u8).collect();
+        let mut search = Search {
+            config,
+            costs: &costs,
+            input: &input,
+            base: 0,
+            length: input.len(),
+            nodes: Vec::new(),
+            literal_prefix: [0; LITERAL_RING],
+            literal_computed: 0,
+            literal_cost: 0,
+        };
+        search.reset(0, input.len(), [4, 11, 15, 16]);
+        let direct = |start: usize, end: usize| -> i64 {
+            input[start..end]
+                .iter()
+                .map(|&byte| costs.literals[usize::from(byte)])
+                .sum()
+        };
+        for start in [0, 1, 127, 128, 129, 200, 255, 256, 500, 690] {
+            search.ensure_literal_prefix(start + LITERAL_LOOKAHEAD);
+            for length in [0, 1, 2, 3, 37, 64, 128] {
+                let end = (start + length).min(input.len());
+                assert_eq!(search.literal_delta(start, end), direct(start, end));
+            }
+            let long_end = (start + 500).min(input.len());
+            assert_eq!(
+                search.literal_delta(start, long_end),
+                direct(start, long_end)
+            );
+        }
+    }
 
     #[test]
     fn refinement_finds_short_offsets_beyond_the_scan_range() {
