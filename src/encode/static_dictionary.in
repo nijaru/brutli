@@ -644,13 +644,15 @@ const SPACE_PREFIX_UPPERCASE_ALL_RULES: &[SuffixRule] = &[
 /// The per-length best-match table: the minimum packed
 /// `(code << 5) | len_code` per match length, mirroring upstream `AddMatch`.
 struct MatchTable {
-    packed: [u32; MAX_MATCH_LENGTH + 1],
+    packed: [std::mem::MaybeUninit<u32>; MAX_MATCH_LENGTH + 1],
+    touched: u64,
 }
 
 impl MatchTable {
     fn new() -> Self {
         Self {
-            packed: [u32::MAX; MAX_MATCH_LENGTH + 1],
+            packed: [std::mem::MaybeUninit::uninit(); MAX_MATCH_LENGTH + 1],
+            touched: 0,
         }
     }
 
@@ -659,8 +661,16 @@ impl MatchTable {
             return;
         }
         let value = ((code << 5) + len_code) as u32;
-        if value < self.packed[len] {
-            self.packed[len] = value;
+        let bit = 1_u64 << len;
+        if self.touched & bit == 0 {
+            self.packed[len].write(value);
+            self.touched |= bit;
+        } else {
+            // SAFETY: the bit is set only after the corresponding slot is written.
+            let current = unsafe { self.packed[len].assume_init_mut() };
+            if value < *current {
+                *current = value;
+            }
         }
     }
 
@@ -671,10 +681,15 @@ impl MatchTable {
         min_length: usize,
         mut emit: impl FnMut(DictionaryMatch),
     ) {
-        for (len, &value) in self.packed.iter().enumerate() {
-            if len < min_length || value == u32::MAX {
-                continue;
-            }
+        if min_length > MAX_MATCH_LENGTH {
+            return;
+        }
+        let mut touched = self.touched & !((1_u64 << min_length) - 1);
+        while touched != 0 {
+            let len = touched.trailing_zeros() as usize;
+            touched &= touched - 1;
+            // SAFETY: the bit is set only after the corresponding slot is written.
+            let value = unsafe { self.packed[len].assume_init() };
             let code = (value >> 5) as usize;
             let len_code = (value & 31) as usize;
             let distance = max_backward + 1 + code;
