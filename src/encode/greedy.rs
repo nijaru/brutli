@@ -657,14 +657,17 @@ impl EncodingBundle {
                         &candidate.distance_frequencies,
                     )
                 };
-                let plain_favored = dual_parse
+                let compressible_utf8 = dual_parse
                     && super::is_mostly_utf8(input)
                     && candidate_bits * 4 < input.len() * 8;
+                let context_rich = candidate.splits.literal.histograms.len() > 5;
+                let plain_favored = compressible_utf8 && !context_rich;
                 if plain_favored {
                     costs = plain();
                 } else {
                     costs = prices(&candidate);
-                    if dual_parse
+                    if !compressible_utf8
+                        && dual_parse
                         && candidate.literal_map.len() == 64
                         && candidate.splits.literal.histograms.len() > 1
                     {
