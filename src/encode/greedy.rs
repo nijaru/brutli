@@ -567,7 +567,9 @@ impl EncodingBundle {
         prefix_bits: usize,
     ) -> (Self, Option<[usize; 4]>) {
         let config = self.config;
+        let small_input = input.len() <= DUAL_PARSE_LIMIT;
         let passes: &[_] = match config.quality() {
+            10 if small_input => &[optimal::Pass::Refine],
             10 => &[optimal::Pass::Initial],
             11 => &[optimal::Pass::Initial, optimal::Pass::Refine],
             _ => return (self, None),
@@ -598,7 +600,7 @@ impl EncodingBundle {
         let mut best = self;
         let mut bits = size(&best);
         let mut distances = None;
-        let dual_parse = config.quality() == 11 && input.len() <= DUAL_PARSE_LIMIT;
+        let dual_parse = config.quality() == 11 && small_input;
         let mut alternate_costs = None;
         for &pass in passes {
             let (parse, ring) = optimal::parse(input, start, config, initial, &costs, pass);
