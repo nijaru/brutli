@@ -267,26 +267,32 @@ impl QualityFiveHasher {
         }
     }
 
+    #[inline(always)]
     fn store(&mut self, input: &[u8], position: usize) {
         let key = hash4(input, position);
         let count = usize::from(self.counts[key]);
         let offset = (key << BLOCK_BITS) + (count & BLOCK_MASK);
-        self.buckets[offset].write(position as u32);
+        // SAFETY: offset is key << 4 plus a 4-bit slot index, in bounds.
+        unsafe { self.buckets.get_unchecked_mut(offset) }.write(position as u32);
         self.counts[key] = self.counts[key].wrapping_add(1);
     }
 
+    #[inline(always)]
     fn store_range(&mut self, input: &[u8], start: usize, end: usize) {
         for position in start..end {
             self.store(input, position);
         }
     }
 
+    #[inline(always)]
     fn bucket_position(&self, offset: usize) -> usize {
         // SAFETY: a bucket slot is read only for indices below `counts[key]`.
         // Each count increment follows a write to the corresponding ring slot,
         // so every reachable slot has been initialized. If the u16 count wraps,
         // all ring slots have necessarily been written many times already.
-        unsafe { *self.buckets[offset].assume_init_ref() as usize }
+        // `offset` derives from a 15-bit hash and a 4-bit slot index, so it is
+        // always within the bucket allocation.
+        unsafe { *self.buckets.get_unchecked(offset).assume_init_ref() as usize }
     }
 
     fn remap_positions(&mut self, dropped: usize) {
@@ -401,7 +407,8 @@ impl QualityFiveHasher {
         }
 
         let offset = bucket_start + (count & BLOCK_MASK);
-        self.buckets[offset].write(position as u32);
+        // SAFETY: offset is key << 4 plus a 4-bit slot index, in bounds.
+        unsafe { self.buckets.get_unchecked_mut(offset) }.write(position as u32);
         self.counts[key] = self.counts[key].wrapping_add(1);
 
         if result.score == MIN_SCORE

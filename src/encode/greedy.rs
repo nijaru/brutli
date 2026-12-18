@@ -883,12 +883,15 @@ fn collect_literals(
     frequencies: &mut [usize],
     splitter: &mut GreedyBlockSplitter,
 ) {
-    for position in start..end {
-        let literal = input[position];
-        frequencies[usize::from(literal)] += 1;
-        if context_plan.count == 1 {
+    if context_plan.count == 1 {
+        for &literal in &input[start..end] {
+            frequencies[usize::from(literal)] += 1;
             splitter.add_symbol(usize::from(literal));
-        } else {
+        }
+    } else {
+        for position in start..end {
+            let literal = input[position];
+            frequencies[usize::from(literal)] += 1;
             let context_id = literal_context_id(input, position, context_plan.mode);
             splitter.add_context_symbol(
                 usize::from(literal),
@@ -948,16 +951,19 @@ fn write_split_literal_range(
     end: usize,
     model: LiteralModel<'_>,
 ) {
-    for position in start..end {
-        let block_type = cursor.before_symbol(writer);
-        let tree = if model.map.is_empty() {
-            block_type
-        } else {
-            usize::from(
+    if model.map.is_empty() {
+        for &literal in &input[start..end] {
+            let block_type = cursor.before_symbol(writer);
+            codes[block_type].write_symbol(writer, u16::from(literal));
+        }
+    } else {
+        for position in start..end {
+            let block_type = cursor.before_symbol(writer);
+            let tree = usize::from(
                 model.map[block_type * 64 + literal_context_id(input, position, model.mode)],
-            )
-        };
-        codes[tree].write_symbol(writer, u16::from(input[position]));
+            );
+            codes[tree].write_symbol(writer, u16::from(input[position]));
+        }
     }
 }
 

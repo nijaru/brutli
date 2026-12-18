@@ -31,6 +31,7 @@ impl BitWriter {
         self.used = start.used;
     }
 
+    #[inline(always)]
     pub(super) fn write_bits(&mut self, mut value: u64, mut count: u8) {
         if count == 0 {
             return;
@@ -57,6 +58,7 @@ impl BitWriter {
         self.used = count;
     }
 
+    #[inline(always)]
     pub(super) fn write_prefix(&mut self, code: u16, count: u8) {
         if count == 0 {
             return;
@@ -119,6 +121,7 @@ impl BitWriter {
         self.bytes
     }
 
+    #[cold]
     fn flush_word(&mut self) {
         self.bytes.extend_from_slice(&self.pending.to_le_bytes());
         self.pending = 0;
@@ -126,12 +129,10 @@ impl BitWriter {
     }
 }
 
+#[inline(always)]
 const fn low_mask(bits: u8) -> u64 {
-    if bits == 64 {
-        u64::MAX
-    } else {
-        (1_u64 << bits) - 1
-    }
+    debug_assert!(bits > 0 && bits <= 64);
+    u64::MAX >> (64 - bits)
 }
 
 #[cfg(test)]

@@ -180,6 +180,7 @@ impl BlockSplitEncoding {
 }
 
 impl BlockCursor<'_> {
+    #[inline(always)]
     pub(super) fn before_symbol(&mut self, writer: &mut BitWriter) -> usize {
         if self.encoding.split.num_types == 1 {
             return 0;
@@ -300,10 +301,12 @@ impl GreedyBlockSplitter {
         }
     }
 
+    #[inline(always)]
     pub(super) fn add_symbol(&mut self, symbol: usize) {
         self.add_context_symbol(symbol, 0);
     }
 
+    #[inline(always)]
     pub(super) fn add_context_symbol(&mut self, symbol: usize, context: usize) {
         debug_assert!(symbol < self.symbol_alphabet_size);
         debug_assert!(context < self.context_count);

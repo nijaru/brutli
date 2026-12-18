@@ -10,6 +10,7 @@ mod prefix_code;
 mod static_dictionary;
 pub(crate) mod stream;
 
+#[inline(always)]
 fn literal_context_id(
     input: &[u8],
     position: usize,
@@ -187,15 +188,25 @@ pub(crate) fn encoder_config(options: EncoderOptions) -> Result<EncoderConfig, E
 /// Count matching bytes in two possibly overlapping search ranges.
 #[inline(always)]
 fn match_length(input: &[u8], a: usize, b: usize, limit: usize) -> usize {
-    let (left, tail) = input[a..a + limit].as_chunks::<8>();
-    let (right, other) = input[b..b + limit].as_chunks::<8>();
-    for (i, (&x, &y)) in left.iter().zip(right).enumerate() {
-        let difference = u64::from_le_bytes(x) ^ u64::from_le_bytes(y);
+    debug_assert!(a + limit <= input.len() && b + limit <= input.len());
+    // SAFETY: the debug assertion above documents the caller invariant; all
+    // reads stay within `limit` bytes of each start position.
+    let left = unsafe { input.as_ptr().add(a) };
+    let right = unsafe { input.as_ptr().add(b) };
+    let mut offset = 0_usize;
+    while offset + 8 <= limit {
+        let x = u64::from_le(unsafe { left.add(offset).cast::<u64>().read_unaligned() });
+        let y = u64::from_le(unsafe { right.add(offset).cast::<u64>().read_unaligned() });
+        let difference = x ^ y;
         if difference != 0 {
-            return i * 8 + difference.trailing_zeros() as usize / 8;
+            return offset + difference.trailing_zeros() as usize / 8;
         }
+        offset += 8;
     }
-    left.len() * 8 + tail.iter().zip(other).take_while(|(x, y)| x == y).count()
+    while offset < limit && unsafe { *left.add(offset) == *right.add(offset) } {
+        offset += 1;
+    }
+    offset
 }
 
 pub(super) fn compress_with_config(input: &[u8], config: EncoderConfig) -> Vec<u8> {

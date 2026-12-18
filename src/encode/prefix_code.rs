@@ -121,6 +121,7 @@ impl PrefixEncoding {
         }
     }
 
+    #[inline(always)]
     pub(super) fn write_symbol(&self, writer: &mut BitWriter, symbol: u16) {
         let code = self.codes[usize::from(symbol)].expect("symbol exists in prefix code");
         writer.write_prefix(code.code, code.bits);
