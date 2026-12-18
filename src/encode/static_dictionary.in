@@ -107,6 +107,7 @@ struct DictionaryHash {
 static DICTIONARY_HASH: OnceLock<DictionaryHash> = OnceLock::new();
 
 impl DictionarySearch {
+    #[inline(always)]
     pub(super) fn find(
         &mut self,
         input: &[u8],

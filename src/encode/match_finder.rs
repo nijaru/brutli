@@ -310,6 +310,7 @@ impl QualityFiveHasher {
         }
     }
 
+    #[inline(always)]
     fn find_longest_match(
         &mut self,
         input: &[u8],
