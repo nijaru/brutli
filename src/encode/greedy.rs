@@ -2,8 +2,8 @@ mod block_split;
 mod literal_context;
 
 use block_split::{
-    BlockCursor, BlockSplitEncoding, GreedyBlockSplitter, SplitResult, write_context_map,
-    write_trivial_context_map,
+    BlockCursor, BlockSplitEncoding, GreedyBlockSplitter, HqKind, SplitResult, cluster_histograms,
+    hq_split_symbols, write_context_map, write_trivial_context_map,
 };
 
 use crate::decode::context::LiteralContextMode;
@@ -25,6 +25,9 @@ const CONTEXT_SAMPLE_STRIDE: usize = 4096;
 const CONTEXT_SAMPLE_LENGTH: usize = 64;
 const COMPLEX_CONTEXT_MIN_SIZE: usize = 1 << 20;
 const CONTEXT_SAVINGS_THRESHOLD: f64 = 0.2;
+// Small inputs can reprice distinctly better with and without per-context
+// literal costs; evaluating both parses is cheap below this size.
+const DUAL_PARSE_LIMIT: usize = 96 * 1024;
 
 const NO_LITERAL_CONTEXT_MAP: [u8; 64] = [0; 64];
 const SIMPLE_UTF8_CONTEXT_MAP: [u8; 64] = [
@@ -383,6 +386,72 @@ impl EncodingBundle {
         Some(())
     }
 
+    /// Build iterative high-quality block splits for every category. Evaluated
+    /// once against the winning parse so the refinement passes stay cheap.
+    fn high_quality_splits(&self, input: &[u8]) -> Option<(Vec<u8>, GreedySplits)> {
+        if self.config.quality() < 10 {
+            return None;
+        }
+        let command_symbols: Vec<u16> = self
+            .commands
+            .iter()
+            .map(|command| command.command.symbol)
+            .chain(self.tail_command.map(|command| command.symbol))
+            .collect();
+        let distance_symbols: Vec<u16> = self
+            .commands
+            .iter()
+            .filter_map(|command| command.distance.map(|distance| distance.symbol))
+            .collect();
+        let command = hq_split_symbols(
+            &command_symbols,
+            usize::from(COMMAND_ALPHABET_SIZE),
+            self.config.quality(),
+            HqKind::Command,
+        );
+        let distance = hq_split_symbols(
+            &distance_symbols,
+            usize::from(self.distance_alphabet),
+            self.config.quality(),
+            HqKind::Distance,
+        );
+        let literal_count = self.literal_frequencies.iter().sum::<usize>();
+        let (literal_map, literal) = if literal_count == 0 {
+            (self.literal_map.clone(), self.splits.literal.clone())
+        } else {
+            let data: Vec<u8> = self
+                .literal_positions(input.len())
+                .map(|position| input[position])
+                .collect();
+            let split_result = hq_split_symbols(&data, 256, self.config.quality(), HqKind::Literal);
+            let split = split_result.split;
+            let mut histograms = vec![vec![0; 256]; split.num_types() * 64];
+            for (position, block) in self
+                .literal_positions(input.len())
+                .zip(split.symbol_types())
+            {
+                let context = super::literal_context_id(input, position, self.literal_mode);
+                histograms[block * 64 + context][usize::from(input[position])] += 1;
+            }
+            let (map, groups) = cluster_histograms(histograms);
+            (
+                map,
+                SplitResult {
+                    split,
+                    histograms: groups,
+                },
+            )
+        };
+        Some((
+            literal_map,
+            GreedySplits {
+                literal,
+                command,
+                distance,
+            },
+        ))
+    }
+
     /// Price the next parse from actual symbols, but choose the winner by
     /// serialization, including tree headers, context maps and block splits.
     /// Only the selected parse may advance the stream's distance cache.
@@ -426,6 +495,8 @@ impl EncodingBundle {
         let mut best = self;
         let mut bits = size(&best);
         let mut distances = None;
+        let dual_parse = config.quality() == 11 && input.len() <= DUAL_PARSE_LIMIT;
+        let mut alternate_costs = None;
         for &pass in passes {
             let (parse, ring) = optimal::parse(input, start, config, initial, &costs, pass);
             if parse.commands.is_empty() {
@@ -455,11 +526,28 @@ impl EncodingBundle {
             }
             // Reprice before regional selection: block switches are indexed by
             // literal count, which is not stable across alternative parses.
-            if matches!(pass, optimal::Pass::Initial)
-                && config.quality() == 11
-                && candidate_bits < bits
-            {
-                costs = prices(&candidate);
+            if matches!(pass, optimal::Pass::Initial) && config.quality() == 11 {
+                let plain = || {
+                    optimal::Costs::new(
+                        &candidate.literal_frequencies,
+                        &candidate.command_frequencies,
+                        &candidate.distance_frequencies,
+                    )
+                };
+                let plain_favored = dual_parse
+                    && super::is_mostly_utf8(input)
+                    && candidate_bits * 4 < input.len() * 8;
+                if plain_favored {
+                    costs = plain();
+                } else {
+                    costs = prices(&candidate);
+                    if dual_parse
+                        && candidate.literal_map.len() == 64
+                        && candidate.splits.literal.histograms.len() > 1
+                    {
+                        alternate_costs = Some(plain());
+                    }
+                }
             }
             if let Some(regional) = regional {
                 candidate_bits = choose(&mut candidate, candidate_bits, regional);
@@ -468,6 +556,54 @@ impl EncodingBundle {
                 best = candidate;
                 bits = candidate_bits;
                 distances = Some(ring);
+            }
+        }
+        if let Some(alternate_cost) = alternate_costs {
+            let (parse, ring) = optimal::parse(
+                input,
+                start,
+                config,
+                initial,
+                &alternate_cost,
+                optimal::Pass::Refine,
+            );
+            if !parse.commands.is_empty()
+                && let Some(mut candidate) =
+                    build_bundle(input, start, config, &parse.commands, parse.tail_start)
+            {
+                drop(parse);
+                let mut candidate_bits = size(&candidate);
+                let regional = candidate.regional_literals(input);
+                let choose = |candidate: &mut Self, current: usize, (map, split)| {
+                    let old_map = std::mem::replace(&mut candidate.literal_map, map);
+                    let old_split = std::mem::replace(&mut candidate.splits.literal, split);
+                    let trial = size(candidate);
+                    if trial < current {
+                        return trial;
+                    }
+                    candidate.literal_map = old_map;
+                    candidate.splits.literal = old_split;
+                    current
+                };
+                if let Some(global) = candidate.global_literals(input) {
+                    candidate_bits = choose(&mut candidate, candidate_bits, global);
+                }
+                if let Some(regional) = regional {
+                    candidate_bits = choose(&mut candidate, candidate_bits, regional);
+                }
+                if candidate_bits < bits {
+                    best = candidate;
+                    bits = candidate_bits;
+                    distances = Some(ring);
+                }
+            }
+        }
+        if let Some((map, splits)) = best.high_quality_splits(input) {
+            let old_map = std::mem::replace(&mut best.literal_map, map);
+            let old_splits = std::mem::replace(&mut best.splits, splits);
+            if size(&best) >= bits {
+                best.literal_map = old_map;
+                best.splits = old_splits;
             }
         }
         (best, distances)
