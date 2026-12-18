@@ -207,13 +207,15 @@ impl<'a> TableRef<'a> {
     pub(super) fn lookup_tagged(self, key: usize) -> (u16, u8, u8) {
         let root = key & self.mask;
         debug_assert!(root < self.entries.len());
-        // Tables are complete prefix codes: every bit pattern selects an
-        // entry written by `from_symbols`.
+        // SAFETY: tables are complete prefix codes; `from_symbols` fills
+        // every reachable entry and `mask` covers the allocated root.
         let mut entry = unsafe { *self.entries.get_unchecked(root) };
         if entry.bits() == 0 {
             let index =
                 usize::from(entry.value()) + ((key >> ROOT_BITS) & usize::from(entry.mask()));
             debug_assert!(index < self.entries.len());
+            // SAFETY: branch offsets and masks address a secondary table
+            // entirely inside the same allocation.
             entry = unsafe { *self.entries.get_unchecked(index) };
         }
         (entry.value(), entry.bits(), entry.second_bits())
@@ -227,11 +229,14 @@ pub(super) fn lookup_full(entries: &[Entry], key: usize) -> (u16, u8, u8) {
     let ptr = entries.as_ptr();
     // Entry is four bytes on every target: symbol/offset, bit count and
     // context tag in the high nibble, then the secondary mask.
+    // SAFETY: the size assertion above guarantees the layout, `root` is within
+    // the root table, and unaligned reads tolerate a 2-byte-aligned allocation.
     let mut raw = unsafe { ptr.add(root).cast::<u32>().read_unaligned() };
     let mut bits = (raw >> 16) as u8;
     if bits & 0x0f == 0 {
         let index = (raw & 0xffff) as usize + ((key >> ROOT_BITS) & ((raw >> 24) as usize));
         debug_assert!(index < entries.len());
+        // SAFETY: the secondary table lies inside the same allocation.
         raw = unsafe { ptr.add(index).cast::<u32>().read_unaligned() };
         bits = (raw >> 16) as u8;
     }
@@ -394,13 +399,14 @@ impl PrefixCode {
                 let entries: &[Entry] = entries;
                 let root = key & mask;
                 debug_assert!(root < entries.len());
-                // Tables are complete prefix codes: every bit pattern selects
-                // an entry written by `from_symbols`.
+                // SAFETY: tables are complete prefix codes; every bit pattern
+                // selects an entry written by `from_symbols`.
                 let mut entry = unsafe { *entries.get_unchecked(root) };
                 if entry.bits() == 0 {
                     let index = usize::from(entry.value())
                         + ((key >> ROOT_BITS) & usize::from(entry.mask()));
                     debug_assert!(index < entries.len());
+                    // SAFETY: branch offsets and masks stay within the table.
                     entry = unsafe { *entries.get_unchecked(index) };
                 }
                 (entry.value(), entry.bits())
