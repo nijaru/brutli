@@ -1040,7 +1040,10 @@ fn choose_q5_literal_context(input: &[u8], quality: u8) -> LiteralContextPlan {
     let entropy_three = if quality < 7 {
         entropy_one * 10.0
     } else {
-        bigrams.chunks_exact(3).map(estimate_entropy).sum::<f64>() / total as f64
+        (estimate_entropy(&bigrams[..3])
+            + estimate_entropy(&bigrams[3..6])
+            + estimate_entropy(&bigrams[6..]))
+            / total as f64
     };
 
     if entropy_one - entropy_two < CONTEXT_SAVINGS_THRESHOLD
