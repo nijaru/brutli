@@ -256,10 +256,7 @@ impl BlockCursor<'_> {
         literals: &[u8],
     ) {
         if self.encoding.split.num_types == 1 {
-            let code = &codes[0];
-            for &literal in literals {
-                code.write_symbol(writer, u16::from(literal));
-            }
+            codes[0].write_literals(writer, literals);
             return;
         }
         let mut offset = 0_usize;
@@ -269,10 +266,7 @@ impl BlockCursor<'_> {
             }
             let block_type = usize::from(self.encoding.split.types[self.block_index]);
             let count = self.remaining.min(literals.len() - offset);
-            let code = &codes[block_type];
-            for &literal in &literals[offset..offset + count] {
-                code.write_symbol(writer, u16::from(literal));
-            }
+            codes[block_type].write_literals(writer, &literals[offset..offset + count]);
             self.remaining -= count;
             offset += count;
         }
@@ -371,14 +365,20 @@ impl GreedyBlockSplitter {
     /// Fold a plain literal run into frequencies and the single-context
     /// block splitter without per-symbol generic context overhead.
     #[inline(always)]
-    pub(super) fn add_literal_run(&mut self, literals: &[u8], frequencies: &mut [usize]) {
+    pub(super) fn add_literal_run(&mut self, mut literals: &[u8], frequencies: &mut [usize]) {
         debug_assert_eq!(self.context_count, 1);
         debug_assert_eq!(self.symbol_alphabet_size, 256);
-        for &literal in literals {
-            let symbol = usize::from(literal);
-            frequencies[symbol] += 1;
-            self.histograms[self.current_histogram][symbol] += 1;
-            self.block_size += 1;
+        while !literals.is_empty() {
+            debug_assert!(self.block_size < self.target_block_size);
+            let count = literals.len().min(self.target_block_size - self.block_size);
+            let histogram = &mut self.histograms[self.current_histogram];
+            for &literal in &literals[..count] {
+                let symbol = usize::from(literal);
+                frequencies[symbol] += 1;
+                histogram[symbol] += 1;
+            }
+            self.block_size += count;
+            literals = &literals[count..];
             if self.block_size == self.target_block_size {
                 self.finish_block(false);
             }

@@ -1074,9 +1074,7 @@ pub(super) fn seed_empty_histogram(frequencies: &mut [usize]) {
 }
 
 fn write_literal_slice(writer: &mut BitWriter, code: &PrefixEncoding, literals: &[u8]) {
-    for &literal in literals {
-        code.write_symbol(writer, u16::from(literal));
-    }
+    code.write_literals(writer, literals);
 }
 
 struct LiteralModel<'a> {

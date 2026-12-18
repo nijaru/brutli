@@ -1,6 +1,10 @@
+use std::mem::MaybeUninit;
+
 use super::bit_writer::BitWriter;
 
 const MAX_CODE_BITS: usize = 15;
+const MAX_HISTOGRAM_LENGTH: usize = 704;
+const MAX_HUFFMAN_NODES: usize = 2 * MAX_HISTOGRAM_LENGTH - 1;
 const CODE_LENGTH_CODE_BITS: usize = 5;
 const INITIAL_REPEATED_CODE_LENGTH: u8 = 8;
 const CODE_LENGTH_ORDER: [u8; 18] = [1, 2, 3, 4, 0, 5, 17, 6, 16, 7, 8, 9, 10, 11, 12, 13, 14, 15];
@@ -14,6 +18,11 @@ struct SymbolCode {
 }
 
 impl SymbolCode {
+    const EMPTY: Self = Self {
+        reversed: 0,
+        bits: 0,
+    };
+
     #[inline(always)]
     fn new(code: u16, bits: u8) -> Self {
         let reversed = if bits == 0 {
@@ -58,7 +67,7 @@ impl HuffmanNode {
 pub(super) struct PrefixEncoding {
     simple_symbols: [u16; 4],
     simple_symbol_count: u8,
-    codes: Vec<Option<SymbolCode>>,
+    codes: Vec<SymbolCode>,
     lengths: Vec<u8>,
 }
 
@@ -67,10 +76,16 @@ impl PrefixEncoding {
     /// The caller keeps the original histogram for data-bit accounting.
     pub(super) fn from_histogram(frequencies: &[usize]) -> Option<Self> {
         assert!(frequencies.len() <= MAX_HISTOGRAM_LENGTH);
-        let mut counts = [0_usize; MAX_HISTOGRAM_LENGTH];
-        counts[..frequencies.len()].copy_from_slice(frequencies);
-        optimize_huffman_counts_for_rle(&mut counts[..frequencies.len()]);
-        Self::from_frequencies(&counts[..frequencies.len()])
+        let mut storage = [MaybeUninit::<usize>::uninit(); MAX_HISTOGRAM_LENGTH];
+        for (slot, &frequency) in storage[..frequencies.len()].iter_mut().zip(frequencies) {
+            slot.write(frequency);
+        }
+        // SAFETY: every element below `frequencies.len()` was just initialized.
+        let counts = unsafe {
+            std::slice::from_raw_parts_mut(storage.as_mut_ptr().cast::<usize>(), frequencies.len())
+        };
+        optimize_huffman_counts_for_rle(counts);
+        Self::from_frequencies(counts)
     }
 
     pub(super) fn from_frequencies(frequencies: &[usize]) -> Option<Self> {
@@ -91,10 +106,10 @@ impl PrefixEncoding {
 
         if symbol_count <= simple_symbols.len() {
             simple_symbols[..symbol_count].sort_unstable();
-            let mut codes = vec![None; frequencies.len()];
+            let mut codes = vec![SymbolCode::EMPTY; frequencies.len()];
             for (index, &symbol) in simple_symbols[..symbol_count].iter().enumerate() {
                 let (code, bits) = simple_symbol_code(index, symbol_count);
-                codes[usize::from(symbol)] = Some(SymbolCode::new(code, bits));
+                codes[usize::from(symbol)] = SymbolCode::new(code, bits);
             }
             return Some(Self {
                 simple_symbols,
@@ -123,7 +138,7 @@ impl PrefixEncoding {
                 if frequency == 0 {
                     0
                 } else {
-                    frequency * usize::from(code.expect("used symbol exists in prefix code").bits)
+                    frequency * usize::from(code.bits)
                 }
             })
             .sum()
@@ -145,15 +160,24 @@ impl PrefixEncoding {
 
     #[inline(always)]
     pub(super) fn write_symbol(&self, writer: &mut BitWriter, symbol: u16) {
-        let code = self.codes[usize::from(symbol)].expect("symbol exists in prefix code");
+        let code = self.codes[usize::from(symbol)];
         writer.write_bits(u64::from(code.reversed), code.bits);
+    }
+
+    /// Writes a literal block through a 256-symbol tree without per-byte
+    /// alphabet bounds checks.
+    pub(super) fn write_literals(&self, writer: &mut BitWriter, literals: &[u8]) {
+        assert_eq!(self.codes.len(), 256);
+        for &literal in literals {
+            // SAFETY: `literal` is a byte and `codes` has all 256 entries.
+            let code = unsafe { *self.codes.get_unchecked(usize::from(literal)) };
+            writer.write_bits(u64::from(code.reversed), code.bits);
+        }
     }
 
     #[inline(always)]
     pub(super) fn symbol_bit_len(&self, symbol: u16) -> u8 {
-        self.codes[usize::from(symbol)]
-            .expect("symbol exists in prefix code")
-            .bits
+        self.codes[usize::from(symbol)].bits
     }
 }
 
@@ -163,11 +187,16 @@ pub(super) fn code_lengths(frequencies: &[usize]) -> Vec<u8> {
     huffman_code_lengths(frequencies)
 }
 
-const MAX_HISTOGRAM_LENGTH: usize = 704;
-
 pub(super) fn optimize_huffman_counts_for_rle(counts: &mut [usize]) {
     const STREAK_LIMIT: usize = 1240;
-    let nonzero_count = counts.iter().filter(|&&count| count != 0).count();
+    let mut nonzero_count = 0_usize;
+    let mut smallest_nonzero = usize::MAX;
+    for &count in counts.iter() {
+        if count != 0 {
+            nonzero_count += 1;
+            smallest_nonzero = smallest_nonzero.min(count);
+        }
+    }
     if nonzero_count < 16 {
         return;
     }
@@ -179,19 +208,11 @@ pub(super) fn optimize_huffman_counts_for_rle(counts: &mut [usize]) {
         return;
     }
 
-    let mut nonzeros = 0_usize;
-    let mut smallest_nonzero = usize::MAX;
-    for &count in &counts[..length] {
-        if count != 0 {
-            nonzeros += 1;
-            smallest_nonzero = smallest_nonzero.min(count);
-        }
-    }
-    if nonzeros < 5 {
+    if nonzero_count < 5 {
         return;
     }
     if smallest_nonzero < 4 {
-        let zeros = length - nonzeros;
+        let zeros = length - nonzero_count;
         if zeros < 6 {
             for index in 1..length.saturating_sub(1) {
                 if counts[index - 1] != 0 && counts[index] == 0 && counts[index + 1] != 0 {
@@ -200,12 +221,18 @@ pub(super) fn optimize_huffman_counts_for_rle(counts: &mut [usize]) {
             }
         }
     }
-    if nonzeros < 28 {
+    if nonzero_count < 28 {
         return;
     }
 
     debug_assert!(length <= MAX_HISTOGRAM_LENGTH);
-    let mut good_for_rle = [0_u8; MAX_HISTOGRAM_LENGTH];
+    let mut good_storage = [MaybeUninit::<u8>::uninit(); MAX_HISTOGRAM_LENGTH];
+    for slot in &mut good_storage[..length] {
+        slot.write(0);
+    }
+    // SAFETY: every element below `length` was just initialized to zero.
+    let good_for_rle =
+        unsafe { std::slice::from_raw_parts_mut(good_storage.as_mut_ptr().cast::<u8>(), length) };
     let mut symbol = counts[0];
     let mut step = 0_usize;
     for index in 0..=length {
@@ -277,6 +304,17 @@ fn huffman_code_lengths(frequencies: &[usize]) -> Vec<u8> {
 }
 
 fn huffman_code_lengths_with_limit(frequencies: &[usize], max_code_bits: usize) -> Vec<u8> {
+    let mut lengths = vec![0_u8; frequencies.len()];
+    huffman_code_lengths_into(frequencies, max_code_bits, &mut lengths);
+    lengths
+}
+
+fn huffman_code_lengths_into(frequencies: &[usize], max_code_bits: usize, lengths: &mut [u8]) {
+    debug_assert_eq!(frequencies.len(), lengths.len());
+    assert!(
+        frequencies.len() <= MAX_HISTOGRAM_LENGTH,
+        "histogram exceeds the supported Huffman alphabet"
+    );
     let active_count = frequencies
         .iter()
         .filter(|&&frequency| frequency != 0)
@@ -286,43 +324,55 @@ fn huffman_code_lengths_with_limit(frequencies: &[usize], max_code_bits: usize) 
     debug_assert!(active_count * 2 - 1 < usize::from(LEAF_SENTINEL));
 
     if active_count == 1 {
-        let mut lengths = vec![0_u8; frequencies.len()];
         let symbol = frequencies
             .iter()
             .position(|&frequency| frequency != 0)
             .expect("active symbol exists");
         lengths[symbol] = 1;
-        return lengths;
+        return;
     }
 
     let mut count_limit = 1_u32;
     loop {
-        let mut nodes = Vec::with_capacity(active_count * 2 - 1);
+        let mut storage = [MaybeUninit::<HuffmanNode>::uninit(); MAX_HUFFMAN_NODES];
+        let mut leaf_count = 0_usize;
         for (symbol, &frequency) in frequencies.iter().enumerate() {
             if frequency == 0 {
                 continue;
             }
             let frequency = u32::try_from(frequency).expect("Brotli histogram count fits in u32");
-            nodes.push(HuffmanNode::leaf(frequency.max(count_limit), symbol));
+            storage[leaf_count].write(HuffmanNode::leaf(frequency.max(count_limit), symbol));
+            leaf_count += 1;
         }
-        sort_huffman_nodes(&mut nodes);
+        // SAFETY: exactly the first `leaf_count` elements were initialized.
+        let leaves = unsafe {
+            std::slice::from_raw_parts_mut(storage.as_mut_ptr().cast::<HuffmanNode>(), leaf_count)
+        };
+        sort_huffman_nodes(leaves);
 
-        let leaf_count = nodes.len();
         let mut next_leaf = 0_usize;
         let mut next_parent = leaf_count;
+        let mut written = leaf_count;
         for _ in 1..leaf_count {
-            let left = take_smallest_node(&nodes, leaf_count, &mut next_leaf, &mut next_parent);
-            let right = take_smallest_node(&nodes, leaf_count, &mut next_leaf, &mut next_parent);
+            // SAFETY: exactly the first `written` elements are initialized.
+            let nodes = unsafe {
+                std::slice::from_raw_parts(storage.as_ptr().cast::<HuffmanNode>(), written)
+            };
+            let left = take_smallest_node(nodes, leaf_count, &mut next_leaf, &mut next_parent);
+            let right = take_smallest_node(nodes, leaf_count, &mut next_leaf, &mut next_parent);
             let total_count = nodes[left]
                 .total_count
                 .checked_add(nodes[right].total_count)
                 .expect("Brotli Huffman population fits in u32");
-            nodes.push(HuffmanNode::parent(total_count, left, right));
+            storage[written].write(HuffmanNode::parent(total_count, left, right));
+            written += 1;
         }
 
-        let mut lengths = vec![0_u8; frequencies.len()];
-        if set_huffman_depths(&nodes, nodes.len() - 1, &mut lengths, max_code_bits) {
-            return lengths;
+        // SAFETY: the first `written` elements are initialized.
+        let nodes =
+            unsafe { std::slice::from_raw_parts(storage.as_ptr().cast::<HuffmanNode>(), written) };
+        if set_huffman_depths(nodes, written - 1, lengths, max_code_bits) {
+            return;
         }
         count_limit *= 2;
     }
@@ -514,18 +564,27 @@ fn simple_symbol_code(symbol_index: usize, symbol_count: usize) -> (u16, u8) {
 
 fn write_complex_prefix_code(writer: &mut BitWriter, lengths: &[u8]) {
     debug_assert!(lengths.iter().filter(|&&length| length != 0).count() > 4);
-    let tokens = tokenize_code_lengths(lengths);
+    assert!(lengths.len() <= MAX_HISTOGRAM_LENGTH);
+    let mut token_storage = [MaybeUninit::<CodeLengthToken>::uninit(); MAX_HISTOGRAM_LENGTH];
+    // SAFETY: the tokenizer initializes the prefix it writes into this slice.
+    let token_slice = unsafe {
+        std::slice::from_raw_parts_mut(
+            token_storage.as_mut_ptr().cast::<CodeLengthToken>(),
+            lengths.len(),
+        )
+    };
+    let token_count = tokenize_code_lengths_into(lengths, token_slice);
+    let tokens = &token_slice[..token_count];
 
     let mut token_frequencies = [0_usize; 18];
-    for token in &tokens {
+    for token in tokens {
         token_frequencies[usize::from(token.symbol)] += 1;
     }
     let (code_length_lengths, code_length_codes) = code_length_code(&token_frequencies);
     write_code_length_code(writer, &code_length_lengths, &token_frequencies);
 
     for token in tokens {
-        let code = code_length_codes[usize::from(token.symbol)]
-            .expect("code-length token is present in its prefix code");
+        let code = code_length_codes[usize::from(token.symbol)];
         writer.write_bits(u64::from(code.reversed), code.bits);
         match token.symbol {
             16 => writer.write_bits(u64::from(token.extra), 2),
@@ -541,7 +600,21 @@ struct CodeLengthToken {
     extra: u8,
 }
 
+#[cfg(test)]
 fn tokenize_code_lengths(lengths: &[u8]) -> Vec<CodeLengthToken> {
+    let mut tokens = vec![
+        CodeLengthToken {
+            symbol: 0,
+            extra: 0
+        };
+        lengths.len()
+    ];
+    let count = tokenize_code_lengths_into(lengths, &mut tokens);
+    tokens.truncate(count);
+    tokens
+}
+
+fn tokenize_code_lengths_into(lengths: &[u8], tokens: &mut [CodeLengthToken]) -> usize {
     let new_length = lengths
         .iter()
         .rposition(|&length| length != 0)
@@ -555,7 +628,7 @@ fn tokenize_code_lengths(lengths: &[u8]) -> Vec<CodeLengthToken> {
     };
 
     let mut previous_value = INITIAL_REPEATED_CODE_LENGTH;
-    let mut tokens = Vec::with_capacity(new_length);
+    let mut tokens_len = 0_usize;
     let mut index = 0_usize;
     while index < new_length {
         let value = lengths[index];
@@ -567,14 +640,21 @@ fn tokenize_code_lengths(lengths: &[u8]) -> Vec<CodeLengthToken> {
         }
 
         if value == 0 {
-            write_zero_repetitions(repetitions, &mut tokens);
+            write_zero_repetitions(repetitions, tokens, &mut tokens_len);
         } else {
-            write_repetitions(previous_value, value, repetitions, &mut tokens);
+            write_repetitions(previous_value, value, repetitions, tokens, &mut tokens_len);
             previous_value = value;
         }
         index += repetitions;
     }
-    tokens
+    tokens_len
+}
+
+#[inline(always)]
+fn push_token(tokens: &mut [CodeLengthToken], len: &mut usize, token: CodeLengthToken) {
+    debug_assert!(*len < tokens.len());
+    tokens[*len] = token;
+    *len += 1;
 }
 
 fn decide_over_rle_use(lengths: &[u8]) -> (bool, bool) {
@@ -611,87 +691,121 @@ fn write_repetitions(
     previous_value: u8,
     value: u8,
     mut repetitions: usize,
-    tokens: &mut Vec<CodeLengthToken>,
+    tokens: &mut [CodeLengthToken],
+    tokens_len: &mut usize,
 ) {
     debug_assert!(repetitions > 0);
     if previous_value != value {
-        tokens.push(CodeLengthToken {
-            symbol: value,
-            extra: 0,
-        });
+        push_token(
+            tokens,
+            tokens_len,
+            CodeLengthToken {
+                symbol: value,
+                extra: 0,
+            },
+        );
         repetitions -= 1;
     }
     if repetitions == 7 {
-        tokens.push(CodeLengthToken {
-            symbol: value,
-            extra: 0,
-        });
+        push_token(
+            tokens,
+            tokens_len,
+            CodeLengthToken {
+                symbol: value,
+                extra: 0,
+            },
+        );
         repetitions -= 1;
     }
     if repetitions < 3 {
-        tokens.extend((0..repetitions).map(|_| CodeLengthToken {
-            symbol: value,
-            extra: 0,
-        }));
+        for _ in 0..repetitions {
+            push_token(
+                tokens,
+                tokens_len,
+                CodeLengthToken {
+                    symbol: value,
+                    extra: 0,
+                },
+            );
+        }
         return;
     }
 
     repetitions -= 3;
-    let start = tokens.len();
+    let start = *tokens_len;
     loop {
-        tokens.push(CodeLengthToken {
-            symbol: 16,
-            extra: (repetitions & 0x3) as u8,
-        });
+        push_token(
+            tokens,
+            tokens_len,
+            CodeLengthToken {
+                symbol: 16,
+                extra: (repetitions & 0x3) as u8,
+            },
+        );
         repetitions >>= 2;
         if repetitions == 0 {
             break;
         }
         repetitions -= 1;
     }
-    tokens[start..].reverse();
+    tokens[start..*tokens_len].reverse();
 }
 
-fn write_zero_repetitions(mut repetitions: usize, tokens: &mut Vec<CodeLengthToken>) {
+fn write_zero_repetitions(
+    mut repetitions: usize,
+    tokens: &mut [CodeLengthToken],
+    tokens_len: &mut usize,
+) {
     if repetitions == 11 {
-        tokens.push(CodeLengthToken {
-            symbol: 0,
-            extra: 0,
-        });
+        push_token(
+            tokens,
+            tokens_len,
+            CodeLengthToken {
+                symbol: 0,
+                extra: 0,
+            },
+        );
         repetitions -= 1;
     }
     if repetitions < 3 {
-        tokens.extend((0..repetitions).map(|_| CodeLengthToken {
-            symbol: 0,
-            extra: 0,
-        }));
+        for _ in 0..repetitions {
+            push_token(
+                tokens,
+                tokens_len,
+                CodeLengthToken {
+                    symbol: 0,
+                    extra: 0,
+                },
+            );
+        }
         return;
     }
 
     repetitions -= 3;
-    let start = tokens.len();
+    let start = *tokens_len;
     loop {
-        tokens.push(CodeLengthToken {
-            symbol: 17,
-            extra: (repetitions & 0x7) as u8,
-        });
+        push_token(
+            tokens,
+            tokens_len,
+            CodeLengthToken {
+                symbol: 17,
+                extra: (repetitions & 0x7) as u8,
+            },
+        );
         repetitions >>= 3;
         if repetitions == 0 {
             break;
         }
         repetitions -= 1;
     }
-    tokens[start..].reverse();
+    tokens[start..*tokens_len].reverse();
 }
 
-fn code_length_code(frequencies: &[usize; 18]) -> ([u8; 18], [Option<SymbolCode>; 18]) {
-    let lengths_vec = huffman_code_lengths_with_limit(frequencies, CODE_LENGTH_CODE_BITS);
+fn code_length_code(frequencies: &[usize; 18]) -> ([u8; 18], [SymbolCode; 18]) {
     let mut lengths = [0_u8; 18];
-    lengths.copy_from_slice(&lengths_vec);
-
-    let codes_vec = canonical_codes(&lengths);
-    let mut codes = [None; 18];
-    codes.copy_from_slice(&codes_vec);
+    huffman_code_lengths_into(frequencies, CODE_LENGTH_CODE_BITS, &mut lengths);
+    let mut codes = [SymbolCode::EMPTY; 18];
+    canonical_codes_into(&lengths, &mut codes);
     if frequencies
         .iter()
         .filter(|&&frequency| frequency != 0)
@@ -702,7 +816,7 @@ fn code_length_code(frequencies: &[usize; 18]) -> ([u8; 18], [Option<SymbolCode>
             .iter()
             .position(|&frequency| frequency != 0)
             .expect("code-length token exists");
-        codes[symbol] = Some(SymbolCode::new(0, 0));
+        codes[symbol] = SymbolCode::new(0, 0);
     }
     (lengths, codes)
 }
@@ -740,7 +854,14 @@ fn write_code_length_code(
     }
 }
 
-fn canonical_codes(lengths: &[u8]) -> Vec<Option<SymbolCode>> {
+fn canonical_codes(lengths: &[u8]) -> Vec<SymbolCode> {
+    let mut codes = vec![SymbolCode::EMPTY; lengths.len()];
+    canonical_codes_into(lengths, &mut codes);
+    codes
+}
+
+fn canonical_codes_into(lengths: &[u8], codes: &mut [SymbolCode]) {
+    debug_assert_eq!(lengths.len(), codes.len());
     debug_assert!(!lengths.is_empty());
     let max_bits = usize::from(lengths.iter().copied().max().unwrap_or(0));
     debug_assert!(max_bits <= MAX_CODE_BITS);
@@ -758,18 +879,16 @@ fn canonical_codes(lengths: &[u8]) -> Vec<Option<SymbolCode>> {
         next_code[bits] = code;
     }
 
-    let mut codes = Vec::with_capacity(lengths.len());
-    for &length in lengths {
-        if length == 0 {
-            codes.push(None);
+    for (length, output) in lengths.iter().zip(codes.iter_mut()) {
+        if *length == 0 {
+            *output = SymbolCode::EMPTY;
         } else {
-            let bits = usize::from(length);
+            let bits = usize::from(*length);
             let code = next_code[bits];
             next_code[bits] += 1;
-            codes.push(Some(SymbolCode::new(code, length)));
+            *output = SymbolCode::new(code, *length);
         }
     }
-    codes
 }
 
 fn write_code_length_value(writer: &mut BitWriter, value: u8) {
