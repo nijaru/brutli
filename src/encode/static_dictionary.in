@@ -473,11 +473,30 @@ fn hash15(word: &[u8]) -> usize {
 
 /// Common prefix of `word` and `data`, capped by both lengths (upstream
 /// `DictMatchLength`).
+#[inline(always)]
 fn dict_match_length(word: &[u8], data: &[u8]) -> usize {
-    word.iter()
-        .zip(data)
-        .take_while(|(left, right)| left == right)
-        .count()
+    let limit = word.len().min(data.len());
+    let mut offset = 0_usize;
+    while offset + 8 <= limit {
+        // SAFETY: both slices have at least eight readable bytes at offset.
+        let left = unsafe {
+            std::ptr::read_unaligned(word.as_ptr().add(offset).cast::<u64>())
+        }
+        .to_le();
+        let right = unsafe {
+            std::ptr::read_unaligned(data.as_ptr().add(offset).cast::<u64>())
+        }
+        .to_le();
+        let difference = left ^ right;
+        if difference != 0 {
+            return offset + (difference.trailing_zeros() as usize >> 3);
+        }
+        offset += 8;
+    }
+    while offset < limit && word[offset] == data[offset] {
+        offset += 1;
+    }
+    offset
 }
 
 /// Full uppercase-form match of `word` at the start of `data` (upstream
