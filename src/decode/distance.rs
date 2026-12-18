@@ -1,6 +1,8 @@
 use super::bit_reader::BitReader;
 
 const SHORT_CODE_COUNT: u16 = 16;
+const SHORT_INDEX_BITS: u64 = 0x1111110000003210;
+const SHORT_DELTA_BITS: u64 = 0x3d2e1f3d2e1f0000;
 const MAX_DISTANCE_BITS: u16 = 24;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,31 +34,17 @@ impl RecentDistances {
         self.values[0] = distance;
     }
 
+    #[inline(always)]
     fn resolve_short(&self, symbol: u16) -> Result<usize, DistanceError> {
-        let (index, delta) = match symbol {
-            0 => (0, 0),
-            1 => (1, 0),
-            2 => (2, 0),
-            3 => (3, 0),
-            4 => (0, -1),
-            5 => (0, 1),
-            6 => (0, -2),
-            7 => (0, 2),
-            8 => (0, -3),
-            9 => (0, 3),
-            10 => (1, -1),
-            11 => (1, 1),
-            12 => (1, -2),
-            13 => (1, 2),
-            14 => (1, -3),
-            15 => (1, 3),
-            _ => return Err(DistanceError::InvalidSymbol),
-        };
-
-        self.values[index]
-            .checked_add_signed(delta)
-            .filter(|&distance| distance != 0)
-            .ok_or(DistanceError::InvalidShortDistance)
+        debug_assert!(symbol < SHORT_CODE_COUNT);
+        let shift = usize::from(symbol) * 4;
+        let index = ((SHORT_INDEX_BITS >> shift) & 0x0f) as usize & 3;
+        let delta = (((SHORT_DELTA_BITS >> shift) as i8) << 4 >> 4) as isize;
+        let distance = self.values[index] as isize + delta;
+        if distance <= 0 {
+            return Err(DistanceError::InvalidShortDistance);
+        }
+        Ok(distance as usize)
     }
 
     /// The caller retains the symbol if the extra bits are incomplete.
