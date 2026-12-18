@@ -371,9 +371,7 @@ pub(super) fn parse(
                     // Only LZ copies can stop early. A dictionary transform
                     // must emit the full transformed word, even at the tail.
                     if m.length_code == 0 && m.length <= 64 {
-                        search.consider_lengths(
-                            from, insert, pos, m.distance, code, min_length, m.length,
-                        );
+                        search.consider_lengths(from, insert, pos, m, code, min_length);
                     } else {
                         search.consider(from, insert, pos, m, code);
                     }
