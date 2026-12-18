@@ -108,13 +108,13 @@ impl MatchFinder {
         self.position = input.len();
 
         match self.quality {
-            2 => self.parse_chunk_typed::<17, 2, 4, true, 4, 0>(input, input_start),
-            3..=4 => self.parse_chunk_typed::<17, 3, 4, true, 8, 0>(input, input_start),
-            5 | 10 | 11 => self.parse_chunk_typed::<15, 4, 4, false, 16, 4>(input, input_start),
-            6 => self.parse_chunk_typed::<15, 5, 4, false, 32, 4>(input, input_start),
-            7 => self.parse_chunk_typed::<15, 6, 10, false, 64, 4>(input, input_start),
-            8 => self.parse_chunk_typed::<15, 7, 10, false, 128, 4>(input, input_start),
-            9 => self.parse_chunk_typed::<15, 8, 16, false, 256, 4>(input, input_start),
+            2 => self.parse_chunk_typed::<17, 2, 4, true, 4, 0, 4>(input, input_start),
+            3..=4 => self.parse_chunk_typed::<17, 3, 4, true, 8, 0, 0>(input, input_start),
+            5 | 10 | 11 => self.parse_chunk_typed::<15, 4, 4, false, 16, 4, 0>(input, input_start),
+            6 => self.parse_chunk_typed::<15, 5, 4, false, 32, 4, 0>(input, input_start),
+            7 => self.parse_chunk_typed::<15, 6, 10, false, 64, 4, 0>(input, input_start),
+            8 => self.parse_chunk_typed::<15, 7, 10, false, 128, 4, 0>(input, input_start),
+            9 => self.parse_chunk_typed::<15, 8, 16, false, 256, 4, 0>(input, input_start),
             _ => unreachable!("quality does not use the greedy match finder"),
         }
     }
@@ -126,6 +126,7 @@ impl MatchFinder {
         const HASH5: bool,
         const SEARCH_DEPTH: usize,
         const MAX_LAZY_DELAYS: usize,
+        const STORE_TAIL: usize,
     >(
         &mut self,
         input: &[u8],
@@ -236,6 +237,9 @@ impl MatchFinder {
                     range_start = range_start
                         .max(position + result.length - (result.distance << 2))
                         .min(range_end);
+                }
+                if STORE_TAIL != 0 {
+                    range_start = range_start.max(range_end.saturating_sub(STORE_TAIL));
                 }
                 self.hasher.store_range::<BUCKET_BITS, BLOCK_BITS, HASH5>(
                     input,
@@ -553,15 +557,23 @@ impl QualityFiveHasher {
             }
 
             let comparison_length = best_length.max(3);
-            if comparison_length < max_length {
-                let compare_at = comparison_length - 3;
-                if read_u32(input, position + compare_at) != read_u32(input, previous + compare_at)
-                {
+            let length = if HASH5 && comparison_length == 3 {
+                let length = quick_match_length(input, previous, position, max_length);
+                if length < 4 {
                     continue;
                 }
-            }
-
-            let length = match_length(input, previous, position, max_length);
+                length
+            } else {
+                if comparison_length < max_length {
+                    let compare_at = comparison_length - 3;
+                    if read_u32(input, position + compare_at)
+                        != read_u32(input, previous + compare_at)
+                    {
+                        continue;
+                    }
+                }
+                match_length(input, previous, position, max_length)
+            };
             if length >= 4 {
                 let score = backward_reference_score(length, backward);
                 if best_score < score {
@@ -637,6 +649,26 @@ fn read_u32(input: &[u8], position: usize) -> u32 {
     // SAFETY: all callers ensure that four bytes starting at `position` are
     // within `input`; `read_unaligned` does not require pointer alignment.
     unsafe { std::ptr::read_unaligned(input.as_ptr().add(position).cast::<u32>()).to_le() }
+}
+
+/// Match length with the first eight bytes loaded once; only valid for the
+/// hash5 parser, whose lookahead margin keeps both starts eight bytes clear.
+#[inline(always)]
+fn quick_match_length(input: &[u8], previous: usize, position: usize, max_length: usize) -> usize {
+    debug_assert!(max_length >= 8);
+    // SAFETY: both positions have eight readable bytes and `previous < position`.
+    let left =
+        unsafe { std::ptr::read_unaligned(input.as_ptr().add(previous).cast::<u64>()) }.to_le();
+    let right =
+        unsafe { std::ptr::read_unaligned(input.as_ptr().add(position).cast::<u64>()) }.to_le();
+    let difference = left ^ right;
+    if difference != 0 {
+        return (difference.trailing_zeros() as usize) >> 3;
+    }
+    if max_length <= 8 {
+        return max_length;
+    }
+    8 + match_length(input, previous + 8, position + 8, max_length - 8)
 }
 
 #[inline(always)]
