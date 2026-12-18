@@ -139,7 +139,7 @@ fn find_blocks<T: Symbol>(
     histograms: &[Vec<usize>],
     insert_cost: &mut [f64],
     costs: &mut [f64],
-    switch_signal: &mut [u8],
+    switch_signal: &mut [u32],
     block_ids: &mut [u8],
 ) -> usize {
     let count = histograms.len();
@@ -147,76 +147,59 @@ fn find_blocks<T: Symbol>(
         block_ids.fill(0);
         return 1;
     }
-    let bitmap_length = count.div_ceil(8);
+    debug_assert!(count <= 32);
     let table = log2_table();
-    let log_totals: Vec<f64> = histograms
-        .iter()
-        .map(|histogram| fast_log2(histogram.iter().sum::<usize>(), table))
-        .collect();
+    let mut log_totals = [0.0_f64; 32];
+    for (index, histogram) in histograms.iter().enumerate() {
+        log_totals[index] = fast_log2(histogram.iter().sum::<usize>(), table);
+    }
     for symbol in 0..alphabet_size {
-        for index in 0..count {
-            insert_cost[symbol * count + index] =
-                log_totals[index] - bit_cost(histograms[index][symbol], table);
+        let row = &mut insert_cost[symbol * count..(symbol + 1) * count];
+        for (index, cost) in row.iter_mut().enumerate() {
+            *cost = log_totals[index] - bit_cost(histograms[index][symbol], table);
         }
     }
     let costs = &mut costs[..count];
     costs.fill(0.0);
-    let active_signal = &mut switch_signal[..data.len() * bitmap_length];
-    active_signal.fill(0);
-    for (byte_index, (&symbol, signal)) in data
-        .iter()
-        .zip(active_signal.chunks_exact_mut(bitmap_length))
-        .enumerate()
-    {
-        let symbol = symbol.index();
-        let row = &insert_cost[symbol * count..(symbol + 1) * count];
+    switch_signal.fill(0);
+    for (byte_index, (&symbol, slot)) in data.iter().zip(switch_signal.iter_mut()).enumerate() {
+        let row = &insert_cost[symbol.index() * count..(symbol.index() + 1) * count];
         let mut minimum = f64::INFINITY;
-        for (cost, &add) in costs.iter_mut().zip(row) {
+        let mut best = 0_u8;
+        for (index, (cost, &add)) in costs.iter_mut().zip(row).enumerate() {
             let value = *cost + add;
             *cost = value;
             if value < minimum {
                 minimum = value;
-            }
-        }
-        let mut best = 0_u8;
-        let mut found_best = false;
-        let mut switch = switch_cost;
-        if byte_index < PROLOGUE_LENGTH {
-            switch *= MAX_BLOCK_SWITCH_COST_BIAS + PROLOGUE_SLOPE * byte_index as f64;
-        }
-        for (index, cost) in costs.iter_mut().enumerate() {
-            *cost -= minimum;
-            if !found_best && *cost <= 0.0 {
                 best = index as u8;
-                found_best = true;
             }
-            if *cost >= switch {
+        }
+        let switch = if byte_index < PROLOGUE_LENGTH {
+            switch_cost * (MAX_BLOCK_SWITCH_COST_BIAS + PROLOGUE_SLOPE * byte_index as f64)
+        } else {
+            switch_cost
+        };
+        let mut signal = 0_u32;
+        for (index, cost) in costs.iter_mut().enumerate() {
+            let value = *cost - minimum;
+            if value >= switch {
                 *cost = switch;
-                let byte = index >> 3;
-                debug_assert!(byte < bitmap_length);
-                // SAFETY: `index < count`, so `byte` is inside this symbol's
-                // signal slice.
-                unsafe {
-                    *signal.get_unchecked_mut(byte) |= 1 << (index & 7);
-                }
+                signal |= 1_u32 << index;
+            } else {
+                *cost = value;
             }
         }
         block_ids[byte_index] = best;
+        *slot = signal;
     }
     let mut block_count = 1_usize;
     let mut byte_index = data.len() - 1;
     let mut current_id = block_ids[byte_index];
     while byte_index > 0 {
-        let mask = 1_u8 << (current_id & 7);
         byte_index -= 1;
-        let signal = usize::from(current_id >> 3);
-        debug_assert!(signal < bitmap_length);
-        // SAFETY: `byte_index < data.len()` and `signal < bitmap_length`, so
-        // this lies in the initialized active signal region.
-        let switched =
-            unsafe { *switch_signal.get_unchecked(byte_index * bitmap_length + signal) & mask }
-                != 0;
-        if switched && current_id != block_ids[byte_index] {
+        if switch_signal[byte_index] & (1_u32 << current_id) != 0
+            && current_id != block_ids[byte_index]
+        {
             current_id = block_ids[byte_index];
             block_count += 1;
         }
@@ -346,8 +329,7 @@ pub(crate) fn split_symbols<T: Symbol>(
     let mut block_ids = vec![0_u8; data.len()];
     let mut insert_cost = vec![0.0_f64; alphabet_size * count];
     let mut costs = vec![0.0_f64; count];
-    let bitmap_length = count.div_ceil(8);
-    let mut switch_signal = vec![0_u8; data.len() * bitmap_length];
+    let mut switch_signal = vec![0_u32; data.len()];
     let mut num_blocks = 0_usize;
     let iterations = if quality < 11 { 3 } else { 5 };
     for _ in 0..iterations {
