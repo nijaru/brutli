@@ -117,6 +117,7 @@ impl HashTree {
     ///
     /// Returns the appended matches; `best_len` starts at the caller's
     /// current best so only strictly longer matches are recorded.
+    #[inline(always)]
     fn store_and_find(
         &mut self,
         input: &[u8],
@@ -204,6 +205,7 @@ impl HashTree {
     /// the HQ quality) bytes back, the tree matches, and the static
     /// dictionary through the full transform space. Returns matches sorted
     /// by strictly increasing length and non-strictly increasing distance.
+    #[inline(always)]
     pub(super) fn find_all_matches(
         &mut self,
         input: &[u8],

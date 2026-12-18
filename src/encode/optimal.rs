@@ -112,6 +112,7 @@ impl Search<'_> {
         }
     }
 
+    #[inline(always)]
     fn consider(
         &mut self,
         start: usize,
