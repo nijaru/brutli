@@ -114,6 +114,10 @@ impl BitWriter {
         debug_assert_eq!(codes.len(), 256);
         let mut pending = self.pending;
         let mut used = self.used;
+        self.bytes.reserve(literals.len() * 2 + 8);
+        let start = self.bytes.len();
+        let output = self.bytes.as_mut_ptr();
+        let mut written = 0_usize;
         for &literal in literals {
             // SAFETY: literal is a byte and codes has 256 entries.
             let code = unsafe { *codes.get_unchecked(usize::from(literal)) };
@@ -123,17 +127,35 @@ impl BitWriter {
                 pending |= u64::from(code.reversed) << used;
                 used = total;
                 if used == 64 {
-                    self.bytes.extend_from_slice(&pending.to_le_bytes());
+                    // SAFETY: reserve covers all flushed words.
+                    unsafe {
+                        output
+                            .add(start + written)
+                            .cast::<u64>()
+                            .write_unaligned(pending.to_le());
+                    }
+                    written += 8;
                     pending = 0;
                     used = 0;
                 }
             } else {
                 let take = 64 - used;
                 pending |= u64::from(code.reversed) << used;
-                self.bytes.extend_from_slice(&pending.to_le_bytes());
+                // SAFETY: reserve covers all flushed words.
+                unsafe {
+                    output
+                        .add(start + written)
+                        .cast::<u64>()
+                        .write_unaligned(pending.to_le());
+                }
+                written += 8;
                 pending = u64::from(code.reversed) >> take;
                 used = total - 64;
             }
+        }
+        // SAFETY: all bytes below `written` were initialized above.
+        unsafe {
+            self.bytes.set_len(start + written);
         }
         self.pending = pending;
         self.used = used;
