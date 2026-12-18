@@ -34,6 +34,10 @@ const SIMPLE_UTF8_CONTEXT_MAP: [u8; 64] = [
     0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
 ];
+const CONTINUATION_CONTEXT_MAP: [u8; 64] = [
+    1, 1, 2, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+];
 const COMPLEX_UTF8_CONTEXT_MAP: [u8; 64] = [
     11, 11, 12, 12, 0, 0, 0, 0, 1, 1, 9, 9, 2, 2, 2, 2, 1, 1, 1, 1, 8, 3, 3, 3, 1, 1, 1, 1, 2, 2,
     2, 2, 8, 4, 4, 4, 8, 7, 4, 4, 8, 0, 0, 0, 3, 3, 3, 3, 5, 5, 10, 5, 5, 5, 10, 5, 6, 6, 6, 6, 6,
@@ -114,7 +118,7 @@ fn build_bundle(
             mode: LiteralContextMode::Utf8,
         }
     } else {
-        choose_q5_literal_context(&input[chunk_start..])
+        choose_q5_literal_context(&input[chunk_start..], config.quality())
     };
     if config.quality() >= 10 && !is_mostly_utf8(&input[chunk_start..]) {
         literal_context.mode = LiteralContextMode::Signed;
@@ -995,7 +999,7 @@ fn window_header_bits(window_bits: u8) -> usize {
     }
 }
 
-fn choose_q5_literal_context(input: &[u8]) -> LiteralContextPlan {
+fn choose_q5_literal_context(input: &[u8], quality: u8) -> LiteralContextPlan {
     if input.len() < CONTEXT_SAMPLE_LENGTH {
         return LiteralContextPlan {
             count: 1,
@@ -1033,17 +1037,30 @@ fn choose_q5_literal_context(input: &[u8]) -> LiteralContextPlan {
     let entropy_one = estimate_entropy(&monograms) / total as f64;
     let entropy_two =
         (estimate_entropy(&two_prefix[..3]) + estimate_entropy(&two_prefix[3..])) / total as f64;
+    let entropy_three = if quality < 7 {
+        entropy_one * 10.0
+    } else {
+        bigrams.chunks_exact(3).map(estimate_entropy).sum::<f64>() / total as f64
+    };
 
-    if entropy_one - entropy_two < CONTEXT_SAVINGS_THRESHOLD {
+    if entropy_one - entropy_two < CONTEXT_SAVINGS_THRESHOLD
+        && entropy_one - entropy_three < CONTEXT_SAVINGS_THRESHOLD
+    {
         LiteralContextPlan {
             count: 1,
             map: NO_LITERAL_CONTEXT_MAP,
             mode: LiteralContextMode::Utf8,
         }
-    } else {
+    } else if entropy_two - entropy_three < 0.02 {
         LiteralContextPlan {
             count: 2,
             map: SIMPLE_UTF8_CONTEXT_MAP,
+            mode: LiteralContextMode::Utf8,
+        }
+    } else {
+        LiteralContextPlan {
+            count: 3,
+            map: CONTINUATION_CONTEXT_MAP,
             mode: LiteralContextMode::Utf8,
         }
     }
@@ -1321,7 +1338,7 @@ mod tests {
 
     #[test]
     fn short_input_skips_literal_context_modeling() {
-        assert_eq!(choose_q5_literal_context(&[b'a'; 63]).count, 1);
+        assert_eq!(choose_q5_literal_context(&[b'a'; 63], 5).count, 1);
     }
 
     #[test]
