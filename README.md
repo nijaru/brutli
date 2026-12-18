@@ -137,8 +137,11 @@ timed loop.
 
 Both file suites include map data, repeated compressed bytes, a 706-byte
 UTF-8 sample and a 256 KiB BinAST slice starting at 6 MiB (`binast_6m`).
-Report these separately when comparing with older runs. The original BinAST
-prefix remains 256 KiB for encoding and 512 KiB for decoding.
+The `corpus` suite also adds deterministic HTML, CSS, JavaScript, JSON,
+font-like structured binary, incompressible random data and a small HTML
+sample alongside the reference text and binary fixtures. Report these
+separately when comparing with older runs. The original BinAST prefix remains
+256 KiB for encoding and 512 KiB for decoding.
 
 On Linux, `bash scripts/profile-decode.sh` uses `perf` and `jq`. Set
 `GOOGLE_BROTLI_BUILD` to the directory containing the static Google libraries

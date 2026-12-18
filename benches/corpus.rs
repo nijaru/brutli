@@ -13,6 +13,14 @@ static BINAST_6M: LazyLock<Vec<u8>> = LazyLock::new(|| fixtures::binast(6 << 20,
 static MAPS: LazyLock<Vec<u8>> = LazyLock::new(|| fixtures::file("mapsdatazrh"));
 static REPEATED: LazyLock<Vec<u8>> = LazyLock::new(|| fixtures::file("compressed_repeated"));
 static UTF8: LazyLock<Vec<u8>> = LazyLock::new(|| fixtures::file("cp852-utf8"));
+static HTML: LazyLock<Vec<u8>> = LazyLock::new(fixtures::generated::html);
+static CSS: LazyLock<Vec<u8>> = LazyLock::new(fixtures::generated::css);
+static JSON: LazyLock<Vec<u8>> = LazyLock::new(fixtures::generated::json);
+static JAVASCRIPT: LazyLock<Vec<u8>> = LazyLock::new(fixtures::generated::javascript);
+static FONT: LazyLock<Vec<u8>> = LazyLock::new(fixtures::generated::font);
+static STRUCTURED_BINARY: LazyLock<Vec<u8>> = LazyLock::new(fixtures::generated::structured_binary);
+static INCOMPRESSIBLE: LazyLock<Vec<u8>> = LazyLock::new(fixtures::generated::incompressible);
+static SMALL: LazyLock<Vec<u8>> = LazyLock::new(fixtures::generated::small);
 
 fn main() {
     print_ratio("alice29", &ALICE);
@@ -24,6 +32,14 @@ fn main() {
     print_ratio("maps", &MAPS);
     print_ratio("compressed-repeated", &REPEATED);
     print_ratio("utf8", &UTF8);
+    print_ratio("html", &HTML);
+    print_ratio("css", &CSS);
+    print_ratio("json", &JSON);
+    print_ratio("javascript", &JAVASCRIPT);
+    print_ratio("font", &FONT);
+    print_ratio("structured-binary", &STRUCTURED_BINARY);
+    print_ratio("incompressible", &INCOMPRESSIBLE);
+    print_ratio("small", &SMALL);
     divan::main();
 }
 
@@ -109,3 +125,11 @@ corpus_benches!(binast_6m, BINAST_6M);
 corpus_benches!(maps, MAPS);
 corpus_benches!(compressed_repeated, REPEATED);
 corpus_benches!(utf8, UTF8);
+corpus_benches!(html, HTML);
+corpus_benches!(css, CSS);
+corpus_benches!(json, JSON);
+corpus_benches!(javascript, JAVASCRIPT);
+corpus_benches!(font, FONT);
+corpus_benches!(structured_binary, STRUCTURED_BINARY);
+corpus_benches!(incompressible, INCOMPRESSIBLE);
+corpus_benches!(small, SMALL);
