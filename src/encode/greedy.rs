@@ -776,6 +776,7 @@ pub(super) fn try_compress(input: &[u8], config: EncoderConfig) -> Option<Vec<u8
 
     let parse = create_backward_references(
         input,
+        config.quality(),
         config.max_backward_distance(),
         config.max_distance(),
         config.search_depth(),
@@ -876,6 +877,7 @@ pub(super) fn compress_stream(input: &[u8], config: EncoderConfig) -> Vec<u8> {
     debug_assert!(input.len() > MAX_META_BLOCK_SIZE);
 
     let mut finder = MatchFinder::new(
+        config.quality(),
         config.max_backward_distance(),
         config.max_distance(),
         config.search_depth(),
@@ -1167,6 +1169,7 @@ mod tests {
         }
         let config = EncoderConfig::new(10, 11, crate::EncoderMode::Font).unwrap();
         let mut finder = MatchFinder::new(
+            config.quality(),
             config.max_backward_distance(),
             config.max_distance(),
             config.search_depth(),

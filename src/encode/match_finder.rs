@@ -5,11 +5,9 @@ use super::match_length;
 use super::static_dictionary::DictionarySearch;
 
 const HASH_MULTIPLIER: u32 = 0x1e35_a7bd;
-const BUCKET_BITS: usize = 15;
-const BUCKET_COUNT: usize = 1 << BUCKET_BITS;
-const BLOCK_BITS: usize = 4;
-const BLOCK_SIZE: usize = 1 << BLOCK_BITS;
-const BLOCK_MASK: usize = BLOCK_SIZE - 1;
+const DEFAULT_BUCKET_BITS: u32 = 15;
+const DEFAULT_BLOCK_BITS: u32 = 4;
+const MAX_RECENT_DISTANCES: usize = 16;
 const HASH_TYPE_LENGTH: usize = 4;
 const STORE_LOOKAHEAD: usize = 4;
 const LITERAL_BYTE_SCORE: usize = 135;
@@ -54,13 +52,14 @@ pub(super) struct MatchFinder {
 
 impl MatchFinder {
     pub(super) fn new(
+        quality: u8,
         max_backward_distance: usize,
         max_distance: usize,
         search_depth: usize,
         max_lazy_delays: usize,
     ) -> Self {
         Self {
-            hasher: QualityFiveHasher::new(),
+            hasher: QualityFiveHasher::new(quality),
             recent_distances: RecentDistances::default(),
             limits: SearchLimits {
                 max_backward: max_backward_distance,
@@ -245,22 +244,47 @@ struct QualityFiveHasher {
     counts: Vec<u16>,
     buckets: Box<[MaybeUninit<u32>]>,
     dictionary: DictionarySearch,
+    bucket_bits: u32,
+    block_bits: u32,
+    block_size: usize,
+    block_mask: usize,
+    num_last_distances: usize,
 }
 
 impl QualityFiveHasher {
-    fn new() -> Self {
+    fn new(quality: u8) -> Self {
+        let (bucket_bits, block_bits, num_last_distances) = match quality {
+            6 => (DEFAULT_BUCKET_BITS, 5, 4),
+            7 => (DEFAULT_BUCKET_BITS, 6, 10),
+            8 => (DEFAULT_BUCKET_BITS, 7, 10),
+            9 => (DEFAULT_BUCKET_BITS, 8, 16),
+            _ => (DEFAULT_BUCKET_BITS, DEFAULT_BLOCK_BITS, 4),
+        };
+        let block_size = 1_usize << block_bits;
+        let bucket_count = 1_usize << bucket_bits;
         Self {
-            counts: vec![0; BUCKET_COUNT],
-            buckets: Box::<[u32]>::new_uninit_slice(BUCKET_COUNT * BLOCK_SIZE),
+            counts: vec![0; bucket_count],
+            buckets: Box::<[u32]>::new_uninit_slice(bucket_count * block_size),
             dictionary: DictionarySearch::default(),
+            bucket_bits,
+            block_bits,
+            block_size,
+            block_mask: block_size - 1,
+            num_last_distances,
         }
     }
 
     #[inline(always)]
+    fn hash4(&self, input: &[u8], position: usize) -> usize {
+        let value = read_u32(input, position);
+        (value.wrapping_mul(HASH_MULTIPLIER) >> (32 - self.bucket_bits)) as usize
+    }
+
+    #[inline(always)]
     fn store(&mut self, input: &[u8], position: usize) {
-        let key = hash4(input, position);
+        let key = self.hash4(input, position);
         let count = self.count_at(key);
-        let offset = (key << BLOCK_BITS) + (usize::from(count) & BLOCK_MASK);
+        let offset = (key << self.block_bits) + (usize::from(count) & self.block_mask);
         // SAFETY: offset is key << 4 plus a 4-bit slot index, in bounds.
         unsafe { self.buckets.get_unchecked_mut(offset) }.write(position as u32);
         self.increment_count(key, count);
@@ -299,10 +323,10 @@ impl QualityFiveHasher {
     }
 
     fn remap_positions(&mut self, dropped: usize) {
-        for key in 0..BUCKET_COUNT {
-            let initialized = usize::from(self.counts[key]).min(BLOCK_SIZE);
+        for key in 0..self.counts.len() {
+            let initialized = usize::from(self.counts[key]).min(self.block_size);
             for slot in 0..initialized {
-                let offset = (key << BLOCK_BITS) + slot;
+                let offset = (key << self.block_bits) + slot;
                 // SAFETY: `initialized` is min(count, BLOCK_SIZE), and every
                 // slot below that bound has been written by `store` (the ring
                 // wraps only after all BLOCK_SIZE slots are initialized).
@@ -328,17 +352,17 @@ impl QualityFiveHasher {
         max_length: usize,
         limits: SearchLimits,
     ) -> SearchResult {
-        let key = hash4(input, position);
+        let key = self.hash4(input, position);
         let count = self.count_at(key);
         let usize_count = usize::from(count);
-        let bucket_start = key << BLOCK_BITS;
+        let bucket_start = key << self.block_bits;
         let mut best_length = 0_usize;
         let mut best_score = MIN_SCORE;
         let mut best_distance = 0_usize;
 
         macro_rules! check_recent_distance {
-            ($index:literal) => {{
-                let backward = recent_distances[$index];
+            ($index:expr, $backward:expr) => {{
+                let backward = $backward;
                 debug_assert!(limits.max_backward <= position);
                 if backward != 0 && backward <= limits.max_backward {
                     let previous = position - backward;
@@ -369,14 +393,38 @@ impl QualityFiveHasher {
             }};
         }
 
-        check_recent_distance!(0);
-        check_recent_distance!(1);
-        check_recent_distance!(2);
-        check_recent_distance!(3);
+        if self.num_last_distances == 4 {
+            check_recent_distance!(0, recent_distances[0]);
+            check_recent_distance!(1, recent_distances[1]);
+            check_recent_distance!(2, recent_distances[2]);
+            check_recent_distance!(3, recent_distances[3]);
+        } else {
+            let mut probes = [0_usize; MAX_RECENT_DISTANCES];
+            probes[..4].copy_from_slice(&recent_distances);
+            let last = recent_distances[0];
+            probes[4] = last.wrapping_sub(1);
+            probes[5] = last.wrapping_add(1);
+            probes[6] = last.wrapping_sub(2);
+            probes[7] = last.wrapping_add(2);
+            probes[8] = last.wrapping_sub(3);
+            probes[9] = last.wrapping_add(3);
+            if self.num_last_distances > 10 {
+                let second = recent_distances[1];
+                probes[10] = second.wrapping_sub(1);
+                probes[11] = second.wrapping_add(1);
+                probes[12] = second.wrapping_sub(2);
+                probes[13] = second.wrapping_add(2);
+                probes[14] = second.wrapping_sub(3);
+                probes[15] = second.wrapping_add(3);
+            }
+            for (index, &probe) in probes.iter().take(self.num_last_distances).enumerate() {
+                check_recent_distance!(index, probe);
+            }
+        }
 
-        let oldest = usize_count.saturating_sub(limits.search_depth.min(BLOCK_SIZE));
+        let oldest = usize_count.saturating_sub(limits.search_depth.min(self.block_size));
         for index in (oldest..usize_count).rev() {
-            let previous = self.bucket_position(bucket_start + (index & BLOCK_MASK));
+            let previous = self.bucket_position(bucket_start + (index & self.block_mask));
             if previous == NO_POSITION as usize {
                 continue;
             }
@@ -406,7 +454,7 @@ impl QualityFiveHasher {
             }
         }
 
-        let offset = bucket_start + (usize_count & BLOCK_MASK);
+        let offset = bucket_start + (usize_count & self.block_mask);
         // SAFETY: offset is key << 4 plus a 4-bit slot index, in bounds.
         unsafe { self.buckets.get_unchecked_mut(offset) }.write(position as u32);
         self.increment_count(key, count);
@@ -440,6 +488,7 @@ impl QualityFiveHasher {
 
 pub(super) fn create_backward_references(
     input: &[u8],
+    quality: u8,
     max_backward_distance: usize,
     max_distance: usize,
     search_depth: usize,
@@ -451,17 +500,13 @@ pub(super) fn create_backward_references(
     );
 
     let mut finder = MatchFinder::new(
+        quality,
         max_backward_distance,
         max_distance,
         search_depth,
         max_lazy_delays,
     );
     finder.parse_chunk(input, 0)
-}
-
-fn hash4(input: &[u8], position: usize) -> usize {
-    let value = read_u32(input, position);
-    ((value.wrapping_mul(HASH_MULTIPLIER)) >> (32 - BUCKET_BITS)) as usize
 }
 
 #[inline(always)]
@@ -497,8 +542,8 @@ fn log2_floor_nonzero(value: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::{
-        BLOCK_BITS, BLOCK_SIZE, QualityFiveHasher, backward_reference_score,
-        create_backward_references, hash4, match_length, score_using_last_distance,
+        QualityFiveHasher, backward_reference_score, create_backward_references, match_length,
+        score_using_last_distance,
     };
     use crate::encode::{DEFAULT_WINDOW_BITS, EncoderConfig};
 
@@ -516,18 +561,18 @@ mod tests {
     #[test]
     fn q5_hasher_keeps_most_recent_positions() {
         let input = vec![b'a'; 64];
-        let mut hasher = QualityFiveHasher::new();
+        let mut hasher = QualityFiveHasher::new(5);
         for position in 0..20 {
             hasher.store(&input, position);
         }
 
-        let key = hash4(&input, 0);
-        let start = key << BLOCK_BITS;
-        let mut positions = (0..BLOCK_SIZE)
+        let key = hasher.hash4(&input, 0);
+        let start = key << hasher.block_bits;
+        let mut positions = (0..hasher.block_size)
             .map(|offset| hasher.bucket_position(start + offset) as u32)
             .collect::<Vec<_>>();
         positions.sort_unstable();
-        let oldest = 20_u32 - BLOCK_SIZE as u32;
+        let oldest = 20_u32 - hasher.block_size as u32;
         assert_eq!(positions, (oldest..20).collect::<Vec<_>>());
     }
 
@@ -547,6 +592,7 @@ mod tests {
         let (max_backward, max_distance, search_depth, max_lazy_delays) = default_limits();
         let parse = create_backward_references(
             b"abcdabcdabcd",
+            5,
             max_backward,
             max_distance,
             search_depth,
@@ -565,6 +611,7 @@ mod tests {
         let (max_backward, max_distance, search_depth, max_lazy_delays) = default_limits();
         let parse = create_backward_references(
             b"time and more",
+            5,
             max_backward,
             max_distance,
             search_depth,
@@ -582,6 +629,7 @@ mod tests {
         let (max_backward, max_distance, search_depth, max_lazy_delays) = default_limits();
         let parse = create_backward_references(
             b"abcdefghijklmno",
+            5,
             max_backward,
             max_distance,
             search_depth,

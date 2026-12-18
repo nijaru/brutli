@@ -31,6 +31,7 @@ pub(crate) struct StreamEncoder {
 impl StreamEncoder {
     pub(crate) fn new(config: EncoderConfig) -> Self {
         let finder = MatchFinder::new(
+            config.quality(),
             config.max_backward_distance(),
             config.max_distance(),
             config.search_depth(),

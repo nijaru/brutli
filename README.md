@@ -89,9 +89,11 @@ Call `finish` until it returns `Done`. The encoder accepts qualities
 `0..=11` and window bits `10..=24`.
 
 Qualities 0 and 1 use independent match searches per fragment. Qualities
-2–9 use greedy parsing, with the same search settings at 5–9. Qualities
-10 and 11 spend more time and memory searching for cheaper command sequences
-and adapting literal trees to the input. Quality 11 adds a wider second search.
+2–9 use greedy parsing; qualities 6–9 widen the match search and
+recent-distance probes incrementally, trading memory and time for smaller
+output. Qualities 10 and 11 spend more time and memory searching for cheaper
+command sequences and adapting literal trees to the input. Quality 11 adds a
+wider second search.
 
 `EncoderMode::Font` changes distance coding at quality 4 and above.
 `Text` and `Generic` currently use the same settings.
