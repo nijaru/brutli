@@ -468,6 +468,7 @@ impl Search<'_> {
 pub(super) enum Pass {
     Initial,
     Refine,
+    Small,
 }
 
 pub(super) fn parse(
@@ -503,9 +504,10 @@ pub(super) fn parse(
         literal_computed: 0,
         literal_cost: 0,
     };
-    let (width, short_scan) = match pass {
-        Pass::Initial => (2, 16),
-        Pass::Refine => (4, 64),
+    let (width, short_scan, probes_primary, probes_other) = match pass {
+        Pass::Initial => (2, 16, 2, 2),
+        Pass::Refine => (4, 64, 16, 4),
+        Pass::Small => (2, 16, 16, 2),
     };
     let mut frontier = Vec::with_capacity(width + 1);
 
@@ -548,10 +550,10 @@ pub(super) fn parse(
                 let offsets = recent[..2].iter().flat_map(|&base| {
                     [-1, 1, -2, 2, -3, 3].map(|delta| base.wrapping_add_signed(delta))
                 });
-                let probes = match pass {
-                    Pass::Initial => 2,
-                    Pass::Refine if from == frontier[0] => 16,
-                    Pass::Refine => 4,
+                let probes = if from == frontier[0] {
+                    probes_primary
+                } else {
+                    probes_other
                 };
                 for distance in recent.into_iter().chain(offsets).take(probes) {
                     if distance == 0

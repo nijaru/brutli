@@ -569,7 +569,7 @@ impl EncodingBundle {
         let config = self.config;
         let small_input = input.len() <= DUAL_PARSE_LIMIT;
         let passes: &[_] = match config.quality() {
-            10 if small_input => &[optimal::Pass::Refine],
+            10 if small_input => &[optimal::Pass::Small],
             10 => &[optimal::Pass::Initial],
             11 => &[optimal::Pass::Initial, optimal::Pass::Refine],
             _ => return (self, None),
