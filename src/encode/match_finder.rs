@@ -8,8 +8,9 @@ const HASH_MULTIPLIER: u32 = 0x1e35_a7bd;
 const DEFAULT_BUCKET_BITS: u32 = 15;
 const DEFAULT_BLOCK_BITS: u32 = 4;
 const MAX_RECENT_DISTANCES: usize = 16;
-const HASH_TYPE_LENGTH: usize = 4;
 const STORE_LOOKAHEAD: usize = 4;
+const QUICK_LOOKAHEAD: usize = 8;
+const HASH_MULTIPLIER_64: u64 = 0x1fe3_5a7b_d357_9bd3;
 const LITERAL_BYTE_SCORE: usize = 135;
 const DISTANCE_BIT_PENALTY: usize = 30;
 const SCORE_BASE: usize = DISTANCE_BIT_PENALTY * usize::BITS as usize;
@@ -48,6 +49,7 @@ pub(super) struct MatchFinder {
     max_lazy_delays: usize,
     position: usize,
     apply_random_heuristics: usize,
+    lookahead: usize,
 }
 
 impl MatchFinder {
@@ -69,6 +71,11 @@ impl MatchFinder {
             max_lazy_delays,
             position: 0,
             apply_random_heuristics: RANDOM_HEURISTICS_WINDOW,
+            lookahead: if quality <= 4 {
+                QUICK_LOOKAHEAD
+            } else {
+                STORE_LOOKAHEAD
+            },
         }
     }
 
@@ -104,7 +111,8 @@ impl MatchFinder {
         debug_assert!(input_start <= input.len());
 
         self.position = input.len();
-        if input.len() <= HASH_TYPE_LENGTH {
+        let lookahead = self.lookahead;
+        if input.len() <= lookahead {
             return Parse {
                 commands: Vec::new(),
                 tail_start: input_start,
@@ -112,14 +120,14 @@ impl MatchFinder {
         }
 
         let end = input.len();
-        let store_end = end - STORE_LOOKAHEAD + 1;
+        let store_end = end - lookahead + 1;
         let mut commands = Vec::new();
         let mut position = input_start;
         let mut insert_start = input_start;
         let mut insert_length = 0_usize;
         let mut apply_random_heuristics = self.apply_random_heuristics;
 
-        while position + HASH_TYPE_LENGTH < end {
+        while position + lookahead < end {
             let mut result = self.hasher.find_longest_match(
                 input,
                 self.recent_distances.values(),
@@ -150,7 +158,7 @@ impl MatchFinder {
                         insert_length += 1;
                         result = next;
                         delayed += 1;
-                        if position + HASH_TYPE_LENGTH >= end {
+                        if position + lookahead >= end {
                             break;
                         }
                     } else {
@@ -196,7 +204,7 @@ impl MatchFinder {
 
                 if position > apply_random_heuristics {
                     if position > apply_random_heuristics + 4 * RANDOM_HEURISTICS_WINDOW {
-                        let margin = (STORE_LOOKAHEAD - 1).max(4);
+                        let margin = (lookahead - 1).max(4);
                         let jump_end = (position + 16).min(end.saturating_sub(margin));
                         while position < jump_end {
                             self.hasher.store(input, position);
@@ -204,7 +212,7 @@ impl MatchFinder {
                             insert_length += 4;
                         }
                     } else {
-                        let margin = (STORE_LOOKAHEAD - 1).max(2);
+                        let margin = (lookahead - 1).max(2);
                         let jump_end = (position + 8).min(end.saturating_sub(margin));
                         while position < jump_end {
                             self.hasher.store(input, position);
@@ -249,15 +257,20 @@ struct QualityFiveHasher {
     block_size: usize,
     block_mask: usize,
     num_last_distances: usize,
+    hash5: bool,
 }
 
 impl QualityFiveHasher {
     fn new(quality: u8) -> Self {
+        // Lower qualities keep just enough ring slots for their search depth;
+        // qualities 2..=4 hash five bytes like upstream's quick hashers.
         let (bucket_bits, block_bits, num_last_distances) = match quality {
             6 => (DEFAULT_BUCKET_BITS, 5, 4),
             7 => (DEFAULT_BUCKET_BITS, 6, 10),
             8 => (DEFAULT_BUCKET_BITS, 7, 10),
             9 => (DEFAULT_BUCKET_BITS, 8, 16),
+            2 => (DEFAULT_BUCKET_BITS, 2, 4),
+            3 | 4 => (DEFAULT_BUCKET_BITS, 3, 4),
             _ => (DEFAULT_BUCKET_BITS, DEFAULT_BLOCK_BITS, 4),
         };
         let block_size = 1_usize << block_bits;
@@ -271,29 +284,66 @@ impl QualityFiveHasher {
             block_size,
             block_mask: block_size - 1,
             num_last_distances,
+            hash5: quality <= 4,
         }
     }
 
     #[inline(always)]
-    fn hash4(&self, input: &[u8], position: usize) -> usize {
-        let value = read_u32(input, position);
-        (value.wrapping_mul(HASH_MULTIPLIER) >> (32 - self.bucket_bits)) as usize
+    fn hash(&self, input: &[u8], position: usize) -> usize {
+        if self.hash5 {
+            debug_assert!(position + 8 <= input.len());
+            // SAFETY: quality 2..=4 parse margins keep eight bytes readable.
+            let load =
+                unsafe { std::ptr::read_unaligned(input.as_ptr().add(position).cast::<u64>()) }
+                    .to_le();
+            ((load << 24).wrapping_mul(HASH_MULTIPLIER_64) >> (64 - self.bucket_bits)) as usize
+        } else {
+            let value = read_u32(input, position);
+            (value.wrapping_mul(HASH_MULTIPLIER) >> (32 - self.bucket_bits)) as usize
+        }
     }
 
     #[inline(always)]
-    fn store(&mut self, input: &[u8], position: usize) {
-        let key = self.hash4(input, position);
+    fn store_key(&mut self, key: usize, position: usize) {
         let count = self.count_at(key);
         let offset = (key << self.block_bits) + (usize::from(count) & self.block_mask);
-        // SAFETY: offset is key << 4 plus a 4-bit slot index, in bounds.
+        // SAFETY: offset is key << block_bits plus a block-mask slot index.
         unsafe { self.buckets.get_unchecked_mut(offset) }.write(position as u32);
         self.increment_count(key, count);
     }
 
     #[inline(always)]
+    fn store(&mut self, input: &[u8], position: usize) {
+        let key = self.hash(input, position);
+        self.store_key(key, position);
+    }
+
+    #[inline(always)]
     fn store_range(&mut self, input: &[u8], start: usize, end: usize) {
-        for position in start..end {
-            self.store(input, position);
+        if self.hash5 {
+            let shift = 64 - self.bucket_bits;
+            let mut position = start;
+            while position + 4 <= end {
+                // SAFETY: callers bound the range by input.len() - 7, so a
+                // group's eight-byte load covers hashes at offsets 0..=3.
+                let load =
+                    unsafe { std::ptr::read_unaligned(input.as_ptr().add(position).cast::<u64>()) }
+                        .to_le();
+                for offset in 0..4 {
+                    let mixed = ((load >> (8 * offset)) << 24).wrapping_mul(HASH_MULTIPLIER_64);
+                    let key = (mixed >> shift) as usize;
+                    self.store_key(key, position + offset);
+                }
+                position += 4;
+            }
+            while position < end {
+                self.store(input, position);
+                position += 1;
+            }
+        } else {
+            for position in start..end {
+                self.store(input, position);
+            }
         }
     }
 
@@ -352,7 +402,7 @@ impl QualityFiveHasher {
         max_length: usize,
         limits: SearchLimits,
     ) -> SearchResult {
-        let key = self.hash4(input, position);
+        let key = self.hash(input, position);
         let count = self.count_at(key);
         let usize_count = usize::from(count);
         let bucket_start = key << self.block_bits;
@@ -521,19 +571,23 @@ fn read_u32(input: &[u8], position: usize) -> u32 {
     unsafe { std::ptr::read_unaligned(input.as_ptr().add(position).cast::<u32>()).to_le() }
 }
 
+#[inline(always)]
 pub(super) fn backward_reference_score(copy_length: usize, distance: usize) -> usize {
     SCORE_BASE + LITERAL_BYTE_SCORE * copy_length
         - DISTANCE_BIT_PENALTY * log2_floor_nonzero(distance)
 }
 
+#[inline(always)]
 fn score_using_last_distance(copy_length: usize) -> usize {
     SCORE_BASE + LITERAL_BYTE_SCORE * copy_length + 15
 }
 
+#[inline(always)]
 fn last_distance_penalty(short_code: usize) -> usize {
     39 + ((0x1ca10_usize >> (short_code & 0xe)) & 0xe)
 }
 
+#[inline(always)]
 fn log2_floor_nonzero(value: usize) -> usize {
     debug_assert!(value != 0);
     usize::BITS as usize - 1 - value.leading_zeros() as usize
@@ -566,7 +620,7 @@ mod tests {
             hasher.store(&input, position);
         }
 
-        let key = hasher.hash4(&input, 0);
+        let key = hasher.hash(&input, 0);
         let start = key << hasher.block_bits;
         let mut positions = (0..hasher.block_size)
             .map(|offset| hasher.bucket_position(start + offset) as u32)

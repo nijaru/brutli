@@ -106,7 +106,16 @@ fn build_bundle(
     debug_assert!(chunk_start < chunk_end);
     debug_assert!(chunk_start <= tail_start && tail_start <= chunk_end);
 
-    let mut literal_context = choose_q5_literal_context(&input[chunk_start..]);
+    let single_tree = config.quality() < 4;
+    let mut literal_context = if single_tree {
+        LiteralContextPlan {
+            count: 1,
+            map: NO_LITERAL_CONTEXT_MAP,
+            mode: LiteralContextMode::Utf8,
+        }
+    } else {
+        choose_q5_literal_context(&input[chunk_start..])
+    };
     if config.quality() >= 10 && !is_mostly_utf8(&input[chunk_start..]) {
         literal_context.mode = LiteralContextMode::Signed;
     }
@@ -132,14 +141,16 @@ fn build_bundle(
         })
         .count();
 
-    let mut literal_splitter = if literal_context.count == 1 {
-        GreedyBlockSplitter::literals(literal_count)
-    } else {
-        GreedyBlockSplitter::contextual_literals(literal_context.count, literal_count)
-    };
-    let mut command_splitter = GreedyBlockSplitter::commands(command_count);
-    let mut distance_splitter =
-        GreedyBlockSplitter::distances(usize::from(distance_alphabet), distance_count);
+    let mut literal_splitter = (!single_tree).then(|| {
+        if literal_context.count == 1 {
+            GreedyBlockSplitter::literals(literal_count)
+        } else {
+            GreedyBlockSplitter::contextual_literals(literal_context.count, literal_count)
+        }
+    });
+    let mut command_splitter = (!single_tree).then(|| GreedyBlockSplitter::commands(command_count));
+    let mut distance_splitter = (!single_tree)
+        .then(|| GreedyBlockSplitter::distances(usize::from(distance_alphabet), distance_count));
 
     let mut literal_frequencies = vec![0_usize; usize::from(LITERAL_ALPHABET_SIZE)];
     let mut command_frequencies = vec![0_usize; usize::from(COMMAND_ALPHABET_SIZE)];
@@ -160,19 +171,31 @@ fn build_bundle(
             )
         });
         command_frequencies[usize::from(command.symbol)] += 1;
-        command_splitter.add_symbol(usize::from(command.symbol));
+        if let Some(splitter) = command_splitter.as_mut() {
+            splitter.add_symbol(usize::from(command.symbol));
+        }
         if let Some(distance) = distance {
             distance_frequencies[usize::from(distance.symbol)] += 1;
-            distance_splitter.add_symbol(usize::from(distance.symbol));
+            if let Some(splitter) = distance_splitter.as_mut() {
+                splitter.add_symbol(usize::from(distance.symbol));
+            }
         }
-        collect_literals(
-            input,
-            parsed.insert_start as usize,
-            (parsed.insert_start + parsed.insert_length) as usize,
-            &literal_context,
-            &mut literal_frequencies,
-            &mut literal_splitter,
-        );
+        let start = parsed.insert_start as usize;
+        let end = start + parsed.insert_length as usize;
+        if let Some(splitter) = literal_splitter.as_mut() {
+            collect_literals(
+                input,
+                start,
+                end,
+                &literal_context,
+                &mut literal_frequencies,
+                splitter,
+            );
+        } else {
+            for &byte in &input[start..end] {
+                literal_frequencies[usize::from(byte)] += 1;
+            }
+        }
         encoded.push(EncodedMatch {
             insert_start: parsed.insert_start,
             insert_length: parsed.insert_length,
@@ -186,22 +209,44 @@ fn build_bundle(
     } else {
         let command = InsertCommand::for_length(tail_length);
         command_frequencies[usize::from(command.symbol)] += 1;
-        command_splitter.add_symbol(usize::from(command.symbol));
-        collect_literals(
-            input,
-            tail_start,
-            chunk_end,
-            &literal_context,
-            &mut literal_frequencies,
-            &mut literal_splitter,
-        );
+        if let Some(splitter) = command_splitter.as_mut() {
+            splitter.add_symbol(usize::from(command.symbol));
+        }
+        if let Some(splitter) = literal_splitter.as_mut() {
+            collect_literals(
+                input,
+                tail_start,
+                chunk_end,
+                &literal_context,
+                &mut literal_frequencies,
+                splitter,
+            );
+        } else {
+            for &byte in &input[tail_start..chunk_end] {
+                literal_frequencies[usize::from(byte)] += 1;
+            }
+        }
         Some(command)
     };
 
-    let splits = GreedySplits {
-        literal: literal_splitter.finish(),
-        command: command_splitter.finish(),
-        distance: distance_splitter.finish(),
+    let single_splits = single_tree.then(|| GreedySplits {
+        literal: SplitResult::single_block(literal_count, vec![literal_frequencies.clone()]),
+        command: SplitResult::single_block(command_count, vec![command_frequencies.clone()]),
+        distance: SplitResult::single_block(distance_count, vec![distance_frequencies.clone()]),
+    });
+    let split_splits = || GreedySplits {
+        literal: literal_splitter
+            .take()
+            .expect("split bundle has a literal splitter")
+            .finish(),
+        command: command_splitter
+            .take()
+            .expect("split bundle has a command splitter")
+            .finish(),
+        distance: distance_splitter
+            .take()
+            .expect("split bundle has a distance splitter")
+            .finish(),
     };
 
     seed_empty_histogram(&mut literal_frequencies);
@@ -223,6 +268,7 @@ fn build_bundle(
     } else {
         PrefixEncoding::from_frequencies(&distance_frequencies)?
     };
+    let splits = single_splits.unwrap_or_else(split_splits);
 
     Some(EncodingBundle {
         config,
@@ -289,9 +335,9 @@ impl EncodingBundle {
             .write_tree(writer, self.distance_alphabet);
 
         for encoded in &self.commands {
+            let (extra, bits) = encoded.command.packed_extra();
             self.command_code
-                .write_symbol(writer, encoded.command.symbol);
-            encoded.command.write_extra(writer);
+                .write_symbol_extra(writer, encoded.command.symbol, extra, bits);
             let start = encoded.insert_start as usize;
             write_literal_slice(
                 writer,
@@ -299,14 +345,16 @@ impl EncodingBundle {
                 &input[start..start + encoded.insert_length as usize],
             );
             if let Some(distance) = encoded.distance {
-                self.distance_code.write_symbol(writer, distance.symbol);
-                distance.write_extra(writer);
+                let (extra, bits) = distance.packed_extra();
+                self.distance_code
+                    .write_symbol_extra(writer, distance.symbol, extra, bits);
             }
         }
 
         if let Some(command) = self.tail_command {
-            self.command_code.write_symbol(writer, command.symbol);
-            command.write_extra(writer);
+            let (extra, bits) = command.packed_extra();
+            self.command_code
+                .write_symbol_extra(writer, command.symbol, extra, bits);
             write_literal_slice(writer, &self.literal_code, &input[self.tail_start..]);
         }
     }
@@ -453,8 +501,13 @@ impl EncodingBundle {
         let mut distance_cursor = encoding.distance_split.cursor();
         for encoded in &self.commands {
             let command_tree = command_cursor.before_symbol(writer);
-            encoding.command_codes[command_tree].write_symbol(writer, encoded.command.symbol);
-            encoded.command.write_extra(writer);
+            let (extra, bits) = encoded.command.packed_extra();
+            encoding.command_codes[command_tree].write_symbol_extra(
+                writer,
+                encoded.command.symbol,
+                extra,
+                bits,
+            );
             write_split_literal_range(
                 writer,
                 &mut literal_cursor,
@@ -469,15 +522,25 @@ impl EncodingBundle {
             );
             if let Some(distance) = encoded.distance {
                 let distance_tree = distance_cursor.before_symbol(writer);
-                encoding.distance_codes[distance_tree].write_symbol(writer, distance.symbol);
-                distance.write_extra(writer);
+                let (extra, bits) = distance.packed_extra();
+                encoding.distance_codes[distance_tree].write_symbol_extra(
+                    writer,
+                    distance.symbol,
+                    extra,
+                    bits,
+                );
             }
         }
 
         if let Some(command) = self.tail_command {
             let command_tree = command_cursor.before_symbol(writer);
-            encoding.command_codes[command_tree].write_symbol(writer, command.symbol);
-            command.write_extra(writer);
+            let (extra, bits) = command.packed_extra();
+            encoding.command_codes[command_tree].write_symbol_extra(
+                writer,
+                command.symbol,
+                extra,
+                bits,
+            );
             write_split_literal_range(
                 writer,
                 &mut literal_cursor,
@@ -1085,6 +1148,7 @@ pub(super) fn seed_empty_histogram(frequencies: &mut [usize]) {
     }
 }
 
+#[inline(always)]
 fn write_literal_slice(writer: &mut BitWriter, code: &PrefixEncoding, literals: &[u8]) {
     code.write_literals(writer, literals);
 }

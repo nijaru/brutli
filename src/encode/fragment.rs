@@ -202,14 +202,8 @@ fn one_pass_fragment(
             end = candidate_end;
         }
 
-        let commands = parse_fragment(
-            fragment,
-            start,
-            end,
-            MIN_MATCH_LEN_Q0,
-            &mut table,
-            table_bits,
-        );
+        let commands =
+            parse_fragment::<MIN_MATCH_LEN_Q0>(fragment, start, end, &mut table, table_bits);
         emit_fragment_metablock(fragment, start, end, &commands, writer, config, ring);
         start = end;
     }
@@ -294,7 +288,11 @@ fn two_pass_fragment(
 
     while start < fragment.len() {
         let end = (start + TWO_PASS_BLOCK_SIZE).min(fragment.len());
-        let commands = parse_fragment(fragment, start, end, min_match, &mut table, table_bits);
+        let commands = if min_match == MIN_MATCH_LEN_Q1_SMALL {
+            parse_fragment::<MIN_MATCH_LEN_Q1_SMALL>(fragment, start, end, &mut table, table_bits)
+        } else {
+            parse_fragment::<MIN_MATCH_LEN_Q1_LARGE>(fragment, start, end, &mut table, table_bits)
+        };
         emit_fragment_metablock(fragment, start, end, &commands, writer, config, ring);
         start = end;
     }
@@ -317,12 +315,11 @@ fn two_pass_fragment(
 /// candidate, hash-table candidate, the `ip_limit` margin, interior table
 /// updates after each copy, chained matches at the copy end, and the
 /// insert-only tail.
-fn parse_fragment(
+fn parse_fragment<const MIN_MATCH: usize>(
     fragment: &[u8],
     start: usize,
     end: usize,
-    min_match: usize,
-    table: &mut [usize],
+    table: &mut [u32],
     table_bits: u32,
 ) -> Vec<FragmentCommand> {
     debug_assert!(start < end);
@@ -340,15 +337,15 @@ fn parse_fragment(
         return commands;
     }
 
-    // Upstream ip_limit: min(block_size - min_match, remaining -
+    // Upstream ip_limit: min(block_size - MIN_MATCH, remaining -
     // kInputMarginBytes). Both margins keep every probe and interior hash
     // load inside the fragment and keep every emitted distance at or below
     // the wire window for any window size.
-    let len_limit = (block_size - min_match).min(fragment.len() - WINDOW_GAP - start);
+    let len_limit = (block_size - MIN_MATCH).min(fragment.len() - WINDOW_GAP - start);
     let ip_limit = start + len_limit;
 
     let mut next_position = start + 1;
-    let mut next_hash = hash_fragment(fragment, next_position, min_match, table_bits);
+    let mut next_hash = hash_fragment::<MIN_MATCH>(fragment, next_position, table_bits);
     let mut skip = SKIP_START;
     let mut next_emit = start;
     let mut last_distance: Option<usize> = None;
@@ -368,22 +365,21 @@ fn parse_fragment(
             if next_position > ip_limit {
                 break 'parse;
             }
-            next_hash = hash_fragment(fragment, next_position, min_match, table_bits);
+            next_hash = hash_fragment::<MIN_MATCH>(fragment, next_position, table_bits);
 
             if let Some(distance) = last_distance
                 && let Some(last_candidate) = position.checked_sub(distance)
-                && is_match_at(fragment, position, last_candidate, min_match)
+                && is_match_at::<MIN_MATCH>(fragment, position, last_candidate)
             {
-                table[hash as usize] = position + 1;
+                table_write(table, hash, (position + 1) as u32);
                 candidate = last_candidate;
                 break 'trawl;
             }
 
-            let table_candidate = table[hash as usize];
-            table[hash as usize] = position + 1;
-            let table_candidate = table_candidate.saturating_sub(1);
+            let table_candidate = (table_read(table, hash) as usize).saturating_sub(1);
+            table_write(table, hash, (position + 1) as u32);
             if table_candidate < position
-                && is_match_at(fragment, position, table_candidate, min_match)
+                && is_match_at::<MIN_MATCH>(fragment, position, table_candidate)
             {
                 candidate = table_candidate;
                 break 'trawl;
@@ -397,12 +393,12 @@ fn parse_fragment(
         }
 
         // Step 2: emit the literals before the match, then the copy.
-        let matched = min_match
+        let matched = MIN_MATCH
             + match_length(
                 fragment,
-                candidate + min_match,
-                position + min_match,
-                end - position - min_match,
+                candidate + MIN_MATCH,
+                position + MIN_MATCH,
+                end - position - MIN_MATCH,
             );
         let distance = position - candidate;
         commands.push(FragmentCommand {
@@ -421,18 +417,18 @@ fn parse_fragment(
         // overlapping matches are found, and chain from the copy-end
         // candidate.
         let mut chain_candidate =
-            store_interior_positions(fragment, position, min_match, table, table_bits, true);
+            store_interior_positions::<MIN_MATCH>(fragment, position, table, table_bits, true);
 
-        while is_match_at(fragment, position, chain_candidate, min_match) {
+        while is_match_at::<MIN_MATCH>(fragment, position, chain_candidate) {
             if position - chain_candidate > FRAGMENT_MAX_DISTANCE {
                 break;
             }
-            let matched = min_match
+            let matched = MIN_MATCH
                 + match_length(
                     fragment,
-                    chain_candidate + min_match,
-                    position + min_match,
-                    end - position - min_match,
+                    chain_candidate + MIN_MATCH,
+                    position + MIN_MATCH,
+                    end - position - MIN_MATCH,
                 );
             let distance = position - chain_candidate;
             commands.push(FragmentCommand {
@@ -447,14 +443,14 @@ fn parse_fragment(
                 break 'parse;
             }
             chain_candidate =
-                store_interior_positions(fragment, position, min_match, table, table_bits, false);
+                store_interior_positions::<MIN_MATCH>(fragment, position, table, table_bits, false);
         }
 
         // The next search starts one byte past the copy end with the skip
         // heuristic reset.
         position += 1;
         next_position = position;
-        next_hash = hash_fragment(fragment, position, min_match, table_bits);
+        next_hash = hash_fragment::<MIN_MATCH>(fragment, position, table_bits);
         skip = SKIP_START;
     }
 
@@ -469,8 +465,8 @@ fn parse_fragment(
 }
 
 /// A fresh zeroed fragment table. Entries store `position + 1`.
-fn fresh_table(table_bits: u32) -> Vec<usize> {
-    vec![0_usize; 1_usize << table_bits]
+fn fresh_table(table_bits: u32) -> Vec<u32> {
+    vec![0_u32; 1_usize << table_bits]
 }
 
 /// Hash-table bit count for an input of `input_size` bytes, capped at
@@ -484,29 +480,69 @@ fn hash_table_bits(max_bits: u32, input_size: usize) -> u32 {
     bits
 }
 
-/// Fragment hash (upstream `Hash` / `HashBytesAtOffset`): a little-endian
-/// 8-byte load at `position`, shifted so the first `length` (4..=6) bytes
-/// occupy the high end, multiplied by `kHashMul32`, keeping the top
-/// `table_bits` bits. The parse margins guarantee 8 readable bytes at
-/// every hashed position.
-fn hash_fragment(input: &[u8], position: usize, length: usize, table_bits: u32) -> u32 {
-    debug_assert!((4..=6).contains(&length));
+/// Little-endian unaligned load; the parse margins keep eight readable
+/// bytes at every hashed position.
+#[inline(always)]
+fn read_u64(input: &[u8], position: usize) -> u64 {
     debug_assert!(position + 8 <= input.len());
-    let load = u64::from_le_bytes(input[position..position + 8].try_into().unwrap());
-    let product = (load << (8 * (8 - length))).wrapping_mul(HASH_MULTIPLIER);
+    // SAFETY: callers keep eight readable bytes at every hashed position.
+    unsafe { std::ptr::read_unaligned(input.as_ptr().add(position).cast::<u64>()) }.to_le()
+}
+
+/// Fragment hash (upstream `Hash` / `HashBytesAtOffset`): the first `LENGTH`
+/// (4..=6) bytes at `offset` within an 8-byte little-endian load are shifted
+/// to the high end, multiplied by `kHashMul32`, and truncated to the top
+/// `table_bits` bits.
+#[inline(always)]
+fn hash_bytes<const LENGTH: usize>(load: u64, offset: usize, table_bits: u32) -> u32 {
+    debug_assert!((4..=6).contains(&LENGTH));
+    debug_assert!(offset + LENGTH <= 8);
+    let product = ((load >> (8 * offset)) << (8 * (8 - LENGTH))).wrapping_mul(HASH_MULTIPLIER);
     (product >> (64 - table_bits)) as u32
 }
 
-/// Match test at two fragment positions (upstream `IsMatch`): q0's 5-byte
-/// form compares a 4-byte word plus a fifth byte; the length form compares
-/// `length` bytes directly.
-fn is_match_at(input: &[u8], position: usize, candidate: usize, min_match: usize) -> bool {
+#[inline(always)]
+fn hash_fragment<const LENGTH: usize>(input: &[u8], position: usize, table_bits: u32) -> u32 {
+    hash_bytes::<LENGTH>(read_u64(input, position), 0, table_bits)
+}
+
+#[inline(always)]
+fn table_read(table: &[u32], hash: u32) -> u32 {
+    debug_assert!((hash as usize) < table.len());
+    // SAFETY: fragment hashes always fit in the table's bit width.
+    unsafe { *table.get_unchecked(hash as usize) }
+}
+
+#[inline(always)]
+fn table_write(table: &mut [u32], hash: u32, value: u32) {
+    debug_assert!((hash as usize) < table.len());
+    // SAFETY: fragment hashes always fit in the table's bit width.
+    unsafe { *table.get_unchecked_mut(hash as usize) = value };
+}
+
+/// Match test at two fragment positions (upstream `IsMatch`): compares a
+/// 4-byte word, then the 0..=2 tail bytes required by `MIN_MATCH`.
+#[inline(always)]
+fn is_match_at<const MIN_MATCH: usize>(input: &[u8], position: usize, candidate: usize) -> bool {
     debug_assert!(candidate < position);
-    if min_match == MIN_MATCH_LEN_Q0 {
-        input[position..position + 4] == input[candidate..candidate + 4]
-            && input[position + 4] == input[candidate + 4]
-    } else {
-        input[position..position + min_match] == input[candidate..candidate + min_match]
+    debug_assert!(MIN_MATCH >= 4 && MIN_MATCH <= 6);
+    debug_assert!(position + MIN_MATCH <= input.len() && candidate + MIN_MATCH <= input.len());
+    // SAFETY: the caller's parse margins keep MIN_MATCH bytes readable at
+    // both positions.
+    unsafe {
+        let left = input.as_ptr().add(position);
+        let right = input.as_ptr().add(candidate);
+        if left.cast::<u32>().read_unaligned() != right.cast::<u32>().read_unaligned() {
+            return false;
+        }
+        match MIN_MATCH {
+            4 => true,
+            5 => *left.add(4) == *right.add(4),
+            _ => {
+                left.add(4).cast::<u16>().read_unaligned()
+                    == right.add(4).cast::<u16>().read_unaligned()
+            }
+        }
     }
 }
 
@@ -519,46 +555,51 @@ fn is_match_at(input: &[u8], position: usize, candidate: usize, min_match: usize
 /// `ip - 3` bytes again for the `ip - 1` slot (upstream
 /// `HashBytesAtOffset(input_bytes, 0, ...)` in the first-copy
 /// `min_match == 4` branch); chained copies hash the slot properly.
-fn store_interior_positions(
+fn store_interior_positions<const MIN_MATCH: usize>(
     fragment: &[u8],
     position: usize,
-    min_match: usize,
-    table: &mut [usize],
+    table: &mut [u32],
     table_bits: u32,
     after_literals: bool,
 ) -> usize {
-    debug_assert!(position >= min_match);
-    let store = |table: &mut [usize], hashed: usize, stored: usize| {
-        let hash = hash_fragment(fragment, hashed, min_match, table_bits);
-        table[hash as usize] = stored + 1;
+    debug_assert!(position >= MIN_MATCH);
+    let store = |table: &mut [u32], load: u64, offset: usize, stored: usize| {
+        let hash = hash_bytes::<MIN_MATCH>(load, offset, table_bits);
+        table_write(table, hash, (stored + 1) as u32);
     };
 
-    match min_match {
+    let (load, current_offset) = match MIN_MATCH {
         MIN_MATCH_LEN_Q1_SMALL => {
-            store(table, position - 3, position - 3);
-            store(table, position - 2, position - 2);
-            let hashed = if after_literals {
-                position - 3
-            } else {
-                position - 1
-            };
-            store(table, hashed, position - 1);
+            let load = read_u64(fragment, position - 3);
+            store(table, load, 0, position - 3);
+            store(table, load, 1, position - 2);
+            let offset = if after_literals { 0 } else { 2 };
+            store(table, load, offset, position - 1);
+            (load, 3)
         }
         MIN_MATCH_LEN_Q0 => {
-            for back in [3, 2, 1] {
-                store(table, position - back, position - back);
+            let load = read_u64(fragment, position - 3);
+            for (offset, back) in [(0, 3), (1, 2), (2, 1)] {
+                store(table, load, offset, position - back);
             }
+            (load, 3)
         }
         _ => {
-            for back in [5, 4, 3, 2, 1] {
-                store(table, position - back, position - back);
+            let load = read_u64(fragment, position - 5);
+            for (offset, back) in [(0, 5), (1, 4), (2, 3)] {
+                store(table, load, offset, position - back);
             }
+            let load = read_u64(fragment, position - 2);
+            for (offset, back) in [(0, 2), (1, 1)] {
+                store(table, load, offset, position - back);
+            }
+            (load, 2)
         }
-    }
+    };
 
-    let current = hash_fragment(fragment, position, min_match, table_bits) as usize;
-    let candidate = table[current];
-    table[current] = position + 1;
+    let current = hash_bytes::<MIN_MATCH>(load, current_offset, table_bits);
+    let candidate = table_read(table, current) as usize;
+    table_write(table, current, (position + 1) as u32);
     candidate.saturating_sub(1)
 }
 
@@ -590,9 +631,10 @@ fn emit_fragment_metablock(
     let max_distance = config.max_backward_distance();
     let ring_snapshot = ring.values();
 
-    let mut literal_frequencies = vec![0_usize; usize::from(LITERAL_ALPHABET_SIZE)];
-    let mut command_frequencies = vec![0_usize; usize::from(COMMAND_ALPHABET_SIZE)];
-    let mut distance_frequencies = vec![0_usize; usize::from(distance_alphabet)];
+    let mut literal_frequencies = [0_usize; 256];
+    let mut command_frequencies = [0_usize; 704];
+    let mut distance_frequencies = [0_usize; 64];
+    debug_assert_eq!(usize::from(distance_alphabet), distance_frequencies.len());
 
     // Symbol stream: the combined insert-and-copy symbol per command, plus
     // the distance symbol and both extras. The final insert-only command
@@ -610,7 +652,7 @@ fn emit_fragment_metablock(
         distance: Option<DistanceCode>,
     }
 
-    let mut encoded = Vec::with_capacity(commands.len());
+    let mut encoded = Vec::with_capacity(commands.len() + 1);
     let mut cursor = start;
     for command in commands {
         let insert_start = cursor;
@@ -687,20 +729,21 @@ fn emit_fragment_metablock(
     for item in &encoded {
         match &item.command {
             WireCommand::Tail(insert) => {
-                command_code.write_symbol(writer, insert.symbol);
-                insert.write_extra(writer);
+                let (extra, bits) = insert.packed_extra();
+                command_code.write_symbol_extra(writer, insert.symbol, extra, bits);
             }
             WireCommand::Copy(copy) => {
-                command_code.write_symbol(writer, copy.symbol);
-                copy.write_extra(writer);
+                let (extra, bits) = copy.packed_extra();
+                command_code.write_symbol_extra(writer, copy.symbol, extra, bits);
             }
         }
-        for &byte in &fragment[item.insert_start..item.insert_start + item.insert_len] {
-            literal_code.write_symbol(writer, u16::from(byte));
-        }
+        literal_code.write_literals(
+            writer,
+            &fragment[item.insert_start..item.insert_start + item.insert_len],
+        );
         if let Some(distance) = item.distance {
-            distance_code.write_symbol(writer, distance.symbol);
-            distance.write_extra(writer);
+            let (extra, bits) = distance.packed_extra();
+            distance_code.write_symbol_extra(writer, distance.symbol, extra, bits);
         }
     }
 

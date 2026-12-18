@@ -1,3 +1,5 @@
+use super::prefix_code::SymbolCode;
+
 #[derive(Debug, Default)]
 pub(super) struct BitWriter {
     bytes: Vec<u8>,
@@ -56,6 +58,85 @@ impl BitWriter {
 
         self.pending = value & low_mask(count);
         self.used = count;
+    }
+
+    /// Writes a prefix code of at most 15 bits (zero bits for a one-symbol
+    /// tree). This is the hot path for symbol and literal streams.
+    #[inline(always)]
+    pub(super) fn write_code(&mut self, code: u16, count: u8) {
+        debug_assert!(count <= 15);
+        let total = u16::from(self.used) + u16::from(count);
+        if total <= u64::BITS as u16 {
+            self.pending |= u64::from(code) << self.used;
+            self.used = total as u8;
+            if self.used == u64::BITS as u8 {
+                self.flush_word();
+            }
+            return;
+        }
+        let take = u64::BITS as u8 - self.used;
+        self.pending |= u64::from(code) << self.used;
+        self.flush_word();
+        self.pending = u64::from(code >> take);
+        self.used = total as u8 - 64;
+    }
+
+    #[inline(always)]
+    pub(super) fn write_code_extra(
+        &mut self,
+        code: u16,
+        code_bits: u8,
+        extra: u64,
+        extra_bits: u8,
+    ) {
+        debug_assert!(code_bits <= 15);
+        debug_assert!(code_bits + extra_bits <= 64);
+        let total = code_bits + extra_bits;
+        let value = u64::from(code) | (extra << code_bits);
+        let full = self.used + total;
+        if full <= 64 {
+            self.pending |= value << self.used;
+            self.used = full;
+            if self.used == 64 {
+                self.flush_word();
+            }
+            return;
+        }
+        let take = 64 - self.used;
+        self.pending |= value << self.used;
+        self.flush_word();
+        self.pending = value >> take;
+        self.used = full - 64;
+    }
+
+    #[inline]
+    pub(super) fn write_literal_codes(&mut self, literals: &[u8], codes: &[SymbolCode]) {
+        debug_assert_eq!(codes.len(), 256);
+        let mut pending = self.pending;
+        let mut used = self.used;
+        for &literal in literals {
+            // SAFETY: literal is a byte and codes has 256 entries.
+            let code = unsafe { *codes.get_unchecked(usize::from(literal)) };
+            debug_assert!(code.bits <= 15);
+            let total = used + code.bits;
+            if total <= 64 {
+                pending |= u64::from(code.reversed) << used;
+                used = total;
+                if used == 64 {
+                    self.bytes.extend_from_slice(&pending.to_le_bytes());
+                    pending = 0;
+                    used = 0;
+                }
+            } else {
+                let take = 64 - used;
+                pending |= u64::from(code.reversed) << used;
+                self.bytes.extend_from_slice(&pending.to_le_bytes());
+                pending = u64::from(code.reversed) >> take;
+                used = total - 64;
+            }
+        }
+        self.pending = pending;
+        self.used = used;
     }
 
     #[inline(always)]

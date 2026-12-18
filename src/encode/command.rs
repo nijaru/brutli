@@ -57,9 +57,16 @@ impl InsertCommand {
         self.insert_bits + self.copy_bits
     }
 
+    pub(super) fn packed_extra(self) -> (u64, u8) {
+        let bits = self.insert_bits + self.copy_bits;
+        debug_assert!(bits <= 48);
+        let extra = u64::from(self.insert_extra) | (u64::from(self.copy_extra) << self.insert_bits);
+        (extra, bits)
+    }
+
     pub(super) fn write_extra(self, writer: &mut BitWriter) {
-        write_length_extra(writer, self.insert_extra, self.insert_bits);
-        write_length_extra(writer, self.copy_extra, self.copy_bits);
+        let (extra, bits) = self.packed_extra();
+        writer.write_bits(extra, bits);
     }
 }
 
@@ -141,9 +148,16 @@ impl ExplicitCommand {
         self.insert_bits + self.copy_bits
     }
 
+    pub(super) fn packed_extra(self) -> (u64, u8) {
+        let bits = self.insert_bits + self.copy_bits;
+        debug_assert!(bits <= 48);
+        let extra = u64::from(self.insert_extra) | (u64::from(self.copy_extra) << self.insert_bits);
+        (extra, bits)
+    }
+
     pub(super) fn write_extra(self, writer: &mut BitWriter) {
-        write_length_extra(writer, self.insert_extra, self.insert_bits);
-        write_length_extra(writer, self.copy_extra, self.copy_bits);
+        let (extra, bits) = self.packed_extra();
+        writer.write_bits(extra, bits);
     }
 }
 
@@ -211,10 +225,6 @@ const fn combine_length_codes(insert_code: u8, copy_code: u8, use_last_distance:
     let mut offset = 2 * ((copy_code >> 3) as usize + 3 * (insert_code >> 3) as usize);
     offset = (offset << 5) + 0x40 + ((0x520d40_usize >> offset) & 0xc0);
     (offset | low_bits) as u16
-}
-
-fn write_length_extra(writer: &mut BitWriter, extra: u32, extra_bits: u8) {
-    writer.write_bits(u64::from(extra), extra_bits);
 }
 
 #[cfg(test)]

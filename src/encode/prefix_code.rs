@@ -12,9 +12,9 @@ const LEAF_SENTINEL: u16 = u16::MAX;
 const HUFFMAN_SHELL_GAPS: [usize; 6] = [132, 57, 23, 10, 4, 1];
 
 #[derive(Debug, Clone, Copy)]
-struct SymbolCode {
-    reversed: u16,
-    bits: u8,
+pub(super) struct SymbolCode {
+    pub(super) reversed: u16,
+    pub(super) bits: u8,
 }
 
 impl SymbolCode {
@@ -160,19 +160,33 @@ impl PrefixEncoding {
 
     #[inline(always)]
     pub(super) fn write_symbol(&self, writer: &mut BitWriter, symbol: u16) {
-        let code = self.codes[usize::from(symbol)];
-        writer.write_bits(u64::from(code.reversed), code.bits);
+        debug_assert!(usize::from(symbol) < self.codes.len());
+        // SAFETY: callers only encode symbols present in this alphabet.
+        let code = unsafe { *self.codes.get_unchecked(usize::from(symbol)) };
+        writer.write_code(code.reversed, code.bits);
+    }
+
+    /// Writes a symbol followed by its extra bits as one bit-buffer append.
+    #[inline(always)]
+    pub(super) fn write_symbol_extra(
+        &self,
+        writer: &mut BitWriter,
+        symbol: u16,
+        extra: u64,
+        extra_bits: u8,
+    ) {
+        debug_assert!(usize::from(symbol) < self.codes.len());
+        // SAFETY: callers only encode symbols present in this alphabet.
+        let code = unsafe { *self.codes.get_unchecked(usize::from(symbol)) };
+        writer.write_code_extra(code.reversed, code.bits, extra, extra_bits);
     }
 
     /// Writes a literal block through a 256-symbol tree without per-byte
     /// alphabet bounds checks.
+    #[inline]
     pub(super) fn write_literals(&self, writer: &mut BitWriter, literals: &[u8]) {
-        assert_eq!(self.codes.len(), 256);
-        for &literal in literals {
-            // SAFETY: `literal` is a byte and `codes` has all 256 entries.
-            let code = unsafe { *self.codes.get_unchecked(usize::from(literal)) };
-            writer.write_bits(u64::from(code.reversed), code.bits);
-        }
+        debug_assert_eq!(self.codes.len(), 256);
+        writer.write_literal_codes(literals, &self.codes);
     }
 
     #[inline(always)]

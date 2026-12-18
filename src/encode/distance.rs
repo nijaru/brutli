@@ -1,5 +1,3 @@
-use super::bit_writer::BitWriter;
-
 const SHORT_CODE_COUNT: u16 = 16;
 const POSTFIX_CODE_COUNT: u16 = 48;
 const LAST_DISTANCE_CODES: [u16; 7] = [8, 6, 4, 0, 5, 7, 9];
@@ -171,8 +169,8 @@ impl DistanceCode {
         self.extra_bits
     }
 
-    pub(super) fn write_extra(self, writer: &mut BitWriter) {
-        writer.write_bits(u64::from(self.extra), self.extra_bits);
+    pub(super) fn packed_extra(self) -> (u64, u8) {
+        (u64::from(self.extra), self.extra_bits)
     }
 }
 
@@ -200,7 +198,8 @@ mod tests {
             assert_eq!(code.extra_bit_count(), 0);
 
             let mut writer = BitWriter::default();
-            code.write_extra(&mut writer);
+            let (extra, bits) = code.packed_extra();
+            writer.write_bits(extra, bits);
             assert!(writer.finish().is_empty());
         }
     }
@@ -323,7 +322,8 @@ mod tests {
     fn writes_distance_extra_bits() {
         let code = DistanceCode::for_distance(17, 4, 0);
         let mut writer = BitWriter::default();
-        code.write_extra(&mut writer);
+        let (extra, bits) = code.packed_extra();
+        writer.write_bits(extra, bits);
         assert!(!writer.finish().is_empty());
     }
 
