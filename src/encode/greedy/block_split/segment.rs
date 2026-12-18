@@ -18,8 +18,8 @@ impl BlockSplit {
             counts[i * k / data.len()][usize::from(symbol)] += 1;
         }
         let mut trace = vec![(0u16, 0u8); data.len()];
+        let mut prices = vec![[0i32; TYPES]; 256];
         for _ in 0..3 {
-            let mut prices = vec![[0i32; TYPES]; 256];
             for (i, h) in counts.iter().enumerate() {
                 let n = h.iter().sum::<usize>() as f64;
                 for (p, &c) in prices.iter_mut().zip(h) {
@@ -27,25 +27,31 @@ impl BlockSplit {
                 }
             }
             let mut costs = [0i32; TYPES];
+            let switch_limit = SWITCH_BITS * SCALE;
+            let cost_slice = &mut costs[..k];
             for (&symbol, step) in data.iter().zip(&mut trace) {
+                let row = &prices[usize::from(symbol)];
                 let mut best = i32::MAX;
-                let mut id = 0;
-                for (i, cost) in costs[..k].iter_mut().enumerate() {
-                    *cost += prices[usize::from(symbol)][i];
-                    if *cost < best {
-                        best = *cost;
+                let mut id = 0_usize;
+                for (i, (cost, &price)) in cost_slice.iter_mut().zip(&row[..k]).enumerate() {
+                    let value = *cost + price;
+                    *cost = value;
+                    if value < best {
+                        best = value;
                         id = i;
                     }
                 }
                 // Switching from the cheapest path dominates every path
                 // more than SWITCH_BITS behind. Only those paths need a
                 // predecessor other than themselves during traceback.
-                let mut mask = 0;
-                for (i, cost) in costs[..k].iter_mut().enumerate() {
-                    *cost -= best;
-                    if *cost > SWITCH_BITS * SCALE {
-                        *cost = SWITCH_BITS * SCALE;
+                let mut mask = 0_u16;
+                for (i, cost) in cost_slice.iter_mut().enumerate() {
+                    let value = *cost - best;
+                    if value > switch_limit {
+                        *cost = switch_limit;
                         mask |= 1 << i;
+                    } else {
+                        *cost = value;
                     }
                 }
                 *step = (mask, id as u8);

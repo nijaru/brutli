@@ -1,7 +1,7 @@
 //! High-quality block splitting for qualities 10 and 11, mirroring the
 //! upstream `SplitByteVector` iterative entropy-code refinement.
 
-use super::{BlockSplit, SplitResult, cluster_histograms};
+use super::{BlockSplit, SplitResult, cluster_histograms, fast_log2, log2_table};
 
 pub(crate) trait Symbol: Copy {
     fn index(self) -> usize;
@@ -80,16 +80,6 @@ fn add_vector<T: Symbol>(histogram: &mut [usize], data: &[T], start: usize, leng
     }
 }
 
-fn random_sample<T: Symbol>(seed: &mut u32, data: &[T], stride: usize, histogram: &mut [usize]) {
-    histogram.fill(0);
-    let (position, length) = if stride >= data.len() {
-        (0, data.len())
-    } else {
-        ((my_rand(seed) as usize) % (data.len() - stride + 1), stride)
-    };
-    add_vector(histogram, data, position, length);
-}
-
 fn initial_entropy_codes<T: Symbol>(
     data: &[T],
     stride: usize,
@@ -112,30 +102,29 @@ fn initial_entropy_codes<T: Symbol>(
     histograms
 }
 
-fn refine_entropy_codes<T: Symbol>(
-    data: &[T],
-    stride: usize,
-    alphabet_size: usize,
-    histograms: &mut [Vec<usize>],
-) {
+fn refine_entropy_codes<T: Symbol>(data: &[T], stride: usize, histograms: &mut [Vec<usize>]) {
     let count = histograms.len();
     let mut iterations = 2 * data.len() / stride + 100;
     iterations = iterations.div_ceil(count) * count;
     let mut seed = 7_u32;
-    let mut sample = vec![0; alphabet_size];
     for iteration in 0..iterations {
-        random_sample(&mut seed, data, stride, &mut sample);
-        for (target, value) in histograms[iteration % count].iter_mut().zip(&sample) {
-            *target += *value;
-        }
+        let (position, length) = if stride >= data.len() {
+            (0, data.len())
+        } else {
+            (
+                (my_rand(&mut seed) as usize) % (data.len() - stride + 1),
+                stride,
+            )
+        };
+        add_vector(&mut histograms[iteration % count], data, position, length);
     }
 }
 
-fn bit_cost(count: usize) -> f64 {
+fn bit_cost(count: usize, table: &[f64; super::LOG2_TABLE_SIZE]) -> f64 {
     if count == 0 {
         -2.0
     } else {
-        (count as f64).log2()
+        fast_log2(count, table)
     }
 }
 
@@ -159,34 +148,42 @@ fn find_blocks<T: Symbol>(
         return 1;
     }
     let bitmap_length = count.div_ceil(8);
+    let table = log2_table();
     let log_totals: Vec<f64> = histograms
         .iter()
-        .map(|histogram| (histogram.iter().sum::<usize>() as f64).log2())
+        .map(|histogram| fast_log2(histogram.iter().sum::<usize>(), table))
         .collect();
     for symbol in 0..alphabet_size {
         for index in 0..count {
             insert_cost[symbol * count + index] =
-                log_totals[index] - bit_cost(histograms[index][symbol]);
+                log_totals[index] - bit_cost(histograms[index][symbol], table);
         }
     }
     let costs = &mut costs[..count];
     costs.fill(0.0);
-    switch_signal.fill(0);
-    for (byte_index, &symbol) in data.iter().enumerate() {
+    let active_signal = &mut switch_signal[..data.len() * bitmap_length];
+    active_signal.fill(0);
+    for (byte_index, (&symbol, signal)) in data
+        .iter()
+        .zip(active_signal.chunks_exact_mut(bitmap_length))
+        .enumerate()
+    {
         let symbol = symbol.index();
         let row = &insert_cost[symbol * count..(symbol + 1) * count];
+        let mut minimum = f64::INFINITY;
         for (cost, &add) in costs.iter_mut().zip(row) {
-            *cost += add;
+            let value = *cost + add;
+            *cost = value;
+            if value < minimum {
+                minimum = value;
+            }
         }
-        let minimum = costs.iter().copied().fold(f64::INFINITY, f64::min);
         let mut best = 0_u8;
         let mut found_best = false;
         let mut switch = switch_cost;
         if byte_index < PROLOGUE_LENGTH {
             switch *= MAX_BLOCK_SWITCH_COST_BIAS + PROLOGUE_SLOPE * byte_index as f64;
         }
-        let signal =
-            &mut switch_signal[byte_index * bitmap_length..(byte_index + 1) * bitmap_length];
         for (index, cost) in costs.iter_mut().enumerate() {
             *cost -= minimum;
             if !found_best && *cost <= 0.0 {
@@ -195,7 +192,13 @@ fn find_blocks<T: Symbol>(
             }
             if *cost >= switch {
                 *cost = switch;
-                signal[index >> 3] |= 1 << (index & 7);
+                let byte = index >> 3;
+                debug_assert!(byte < bitmap_length);
+                // SAFETY: `index < count`, so `byte` is inside this symbol's
+                // signal slice.
+                unsafe {
+                    *signal.get_unchecked_mut(byte) |= 1 << (index & 7);
+                }
             }
         }
         block_ids[byte_index] = best;
@@ -206,9 +209,14 @@ fn find_blocks<T: Symbol>(
     while byte_index > 0 {
         let mask = 1_u8 << (current_id & 7);
         byte_index -= 1;
-        if switch_signal[byte_index * bitmap_length + usize::from(current_id >> 3)] & mask != 0
-            && current_id != block_ids[byte_index]
-        {
+        let signal = usize::from(current_id >> 3);
+        debug_assert!(signal < bitmap_length);
+        // SAFETY: `byte_index < data.len()` and `signal < bitmap_length`, so
+        // this lies in the initialized active signal region.
+        let switched =
+            unsafe { *switch_signal.get_unchecked(byte_index * bitmap_length + signal) & mask }
+                != 0;
+        if switched && current_id != block_ids[byte_index] {
             current_id = block_ids[byte_index];
             block_count += 1;
         }
@@ -334,7 +342,7 @@ pub(crate) fn split_symbols<T: Symbol>(
     }
 
     let mut histograms = initial_entropy_codes(data, parameters.stride, alphabet_size, count);
-    refine_entropy_codes(data, parameters.stride, alphabet_size, &mut histograms);
+    refine_entropy_codes(data, parameters.stride, &mut histograms);
     let mut block_ids = vec![0_u8; data.len()];
     let mut insert_cost = vec![0.0_f64; alphabet_size * count];
     let mut costs = vec![0.0_f64; count];

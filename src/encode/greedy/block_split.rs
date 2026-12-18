@@ -849,6 +849,7 @@ pub(super) fn cluster_histograms(histograms: Vec<Vec<usize>>) -> (Vec<u8>, Vec<V
     let mut map = vec![0; order.len()];
     let mut groups: Vec<Vec<usize>> = Vec::new();
     let mut costs = Vec::new();
+    let mut merged = Vec::new();
     for (id, row) in order {
         if row.iter().all(|&n| n == 0) {
             break;
@@ -858,10 +859,12 @@ pub(super) fn cluster_histograms(histograms: Vec<Vec<usize>>) -> (Vec<u8>, Vec<V
         let mut index = groups.len();
         let mut best_merge = f64::INFINITY;
         let mut best_merge_index = 0;
-        let mut merged = vec![0; row.len()];
+        if merged.len() != row.len() {
+            merged.resize(row.len(), 0);
+        }
         for (i, group) in groups.iter().enumerate() {
-            for j in 0..row.len() {
-                merged[j] = group[j] + row[j];
+            for (value, (&left, &right)) in merged.iter_mut().zip(group.iter().zip(&row)) {
+                *value = left + right;
             }
             let delta = population_cost(&merged) - costs[i];
             if delta < best_merge {
@@ -940,14 +943,15 @@ fn population_cost(histogram: &[usize]) -> f64 {
         let hmax = h23.max(h[0]);
         return FOUR + (3 * h23 + 2 * (h[0] + h[1]) - hmax) as f64;
     }
-    let log2total = (total as f64).log2();
+    let table = log2_table();
+    let log2total = fast_log2(total, table);
     let mut bits = 0.0_f64;
     let mut max_depth = 1_usize;
     let mut depth_histo = [0_usize; CODE_LENGTH_CODES];
     let mut index = 0_usize;
     while index < histogram.len() {
         if histogram[index] > 0 {
-            let log2p = log2total - (histogram[index] as f64).log2();
+            let log2p = log2total - fast_log2(histogram[index], table);
             bits += histogram[index] as f64 * log2p;
             let depth = (log2p + 0.5) as usize;
             let depth = depth.min(15);
