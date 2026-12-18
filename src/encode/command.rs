@@ -63,6 +63,54 @@ impl InsertCommand {
     }
 }
 
+const COMMAND_CODE_COUNT: usize = 24;
+const COMMAND_TABLE_SIZE: usize = 2 * COMMAND_CODE_COUNT * COMMAND_CODE_COUNT;
+const COMMAND_TABLE: [u32; COMMAND_TABLE_SIZE] = {
+    let mut table = [0_u32; COMMAND_TABLE_SIZE];
+    let mut insert_code = 0;
+    while insert_code < COMMAND_CODE_COUNT {
+        let mut copy_code = 0;
+        while copy_code < COMMAND_CODE_COUNT {
+            let extra_bits = INSERT_EXTRA_BITS[insert_code] + COPY_EXTRA_BITS[copy_code];
+            let mut use_last = 0;
+            while use_last < 2 {
+                let symbol =
+                    combine_length_codes(insert_code as u8, copy_code as u8, use_last == 1) as u32;
+                table[(use_last * COMMAND_CODE_COUNT + insert_code) * COMMAND_CODE_COUNT
+                    + copy_code] = symbol | ((extra_bits as u32) << 16);
+                use_last += 1;
+            }
+            copy_code += 1;
+        }
+        insert_code += 1;
+    }
+    table
+};
+
+#[derive(Clone, Copy)]
+pub(super) struct InsertEncoding {
+    code: u8,
+}
+
+impl InsertEncoding {
+    #[inline(always)]
+    pub(super) fn new(length: usize) -> Self {
+        Self {
+            code: INSERT.encode_code(length) as u8,
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn command(self, copy_length_code: usize, use_last_distance: bool) -> (u16, u8) {
+        let copy_code = COPY.encode_code(copy_length_code);
+        let index = (usize::from(use_last_distance) * COMMAND_CODE_COUNT + usize::from(self.code))
+            * COMMAND_CODE_COUNT
+            + copy_code;
+        let packed = COMMAND_TABLE[index];
+        ((packed & 0xffff) as u16, (packed >> 16) as u8)
+    }
+}
+
 impl ExplicitCommand {
     pub(super) fn for_lengths(insert_length: usize, copy_length: usize) -> Self {
         Self::for_insert_and_copy_code(insert_length, copy_length, false)
@@ -130,13 +178,18 @@ impl LengthAlphabet {
     }
 
     #[inline]
-    fn encode(&self, length: usize) -> LengthCode {
+    fn encode_code(&self, length: usize) -> usize {
         debug_assert!(length >= self.bases[0] && length <= 1 << 24);
-        let code = if let Some(&short) = self.short.get(length) {
-            usize::from(short)
+        if length < self.short.len() {
+            usize::from(self.short[length])
         } else {
             self.bases.partition_point(|&base| base <= length) - 1
-        };
+        }
+    }
+
+    #[inline]
+    fn encode(&self, length: usize) -> LengthCode {
+        let code = self.encode_code(length);
         LengthCode {
             code: code as u8,
             extra: (length - self.bases[code]) as u32,
@@ -145,8 +198,8 @@ impl LengthAlphabet {
     }
 }
 
-fn combine_length_codes(insert_code: u8, copy_code: u8, use_last_distance: bool) -> u16 {
-    let low_bits = usize::from((copy_code & 7) | ((insert_code & 7) << 3));
+const fn combine_length_codes(insert_code: u8, copy_code: u8, use_last_distance: bool) -> u16 {
+    let low_bits = ((copy_code & 7) | ((insert_code & 7) << 3)) as usize;
     if use_last_distance && insert_code < 8 && copy_code < 16 {
         return (if copy_code < 8 {
             low_bits
@@ -155,7 +208,7 @@ fn combine_length_codes(insert_code: u8, copy_code: u8, use_last_distance: bool)
         }) as u16;
     }
 
-    let mut offset = 2 * (usize::from(copy_code >> 3) + 3 * usize::from(insert_code >> 3));
+    let mut offset = 2 * ((copy_code >> 3) as usize + 3 * (insert_code >> 3) as usize);
     offset = (offset << 5) + 0x40 + ((0x520d40_usize >> offset) & 0xc0);
     (offset | low_bits) as u16
 }

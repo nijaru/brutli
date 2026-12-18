@@ -61,6 +61,13 @@ impl TreeMatch {
     }
 }
 
+/// Marks the high bit of each byte equal to `byte` in `word`.
+#[inline(always)]
+fn matching_byte_mask(word: u64, byte: u8) -> u64 {
+    let value = word ^ u64::from(byte).wrapping_mul(0x0101_0101_0101_0101);
+    value.wrapping_sub(0x0101_0101_0101_0101) & !value & 0x8080_8080_8080_8080
+}
+
 /// The binary-tree hasher (upstream `HashToBinaryTree`).
 #[derive(Debug)]
 pub(super) struct HashTree {
@@ -222,20 +229,54 @@ impl HashTree {
         let mut best_len = 1_usize;
 
         // Short matches: scan backwards for 2..=3-byte matches close to the
-        // current position (upstream's best_len <= 2 loop).
+        // current position (upstream's best_len <= 2 loop). Check eight
+        // starting positions per word when the slice permits.
         let stop = position.saturating_sub(short_match_max_backward.min(max_backward));
-        let pair = &input[position..position + 2];
-        for scan in (stop..position).rev() {
-            if &input[scan..scan + 2] != pair {
+        let first = input[position];
+        let second = input[position + 1];
+        let mut scan_end = position;
+        'short_scan: while scan_end > stop {
+            if scan_end - stop >= 8 && scan_end < input.len() {
+                let base = scan_end - 8;
+                let word0 = u64::from_le_bytes(
+                    input[base..base + 8]
+                        .try_into()
+                        .expect("word scan reads eight bytes"),
+                );
+                let word1 = u64::from_le_bytes(
+                    input[base + 1..base + 9]
+                        .try_into()
+                        .expect("word scan reads eight bytes"),
+                );
+                let mut hits = matching_byte_mask(word0, first) & matching_byte_mask(word1, second);
+                while hits != 0 {
+                    let bit = 63 - hits.leading_zeros();
+                    hits &= !(1_u64 << bit);
+                    let scan = base + (bit >> 3) as usize;
+                    let backward = position - scan;
+                    let len = match_length(input, scan, position, max_length);
+                    if len > best_len {
+                        best_len = len;
+                        matches.push(TreeMatch::lz77(backward, len));
+                        if len > 2 {
+                            break 'short_scan;
+                        }
+                    }
+                }
+                scan_end = base;
                 continue;
             }
-            let backward = position - scan;
-            let len = match_length(input, scan, position, max_length);
+            scan_end -= 1;
+            if input[scan_end] != first || input[scan_end + 1] != second {
+                continue;
+            }
+            let backward = position - scan_end;
+            let len = match_length(input, scan_end, position, max_length);
             if len > best_len {
                 best_len = len;
                 matches.push(TreeMatch::lz77(backward, len));
                 if len > 2 {
-                    break;
+                    break 'short_scan;
                 }
             }
         }

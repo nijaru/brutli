@@ -5,7 +5,7 @@
 //! caches, so the result is a candidate, not a guarantee of optimality.
 
 use super::EncoderConfig;
-use super::command::{ExplicitCommand, InsertCommand};
+use super::command::{InsertCommand, InsertEncoding};
 use super::distance::{DistanceCode, RecentDistances};
 use super::hash_tree::{HashTree, STORE_LOOKAHEAD, TreeMatch};
 use super::match_finder::{MatchCommand, Parse};
@@ -297,7 +297,7 @@ impl Search<'_> {
     fn consider(
         &mut self,
         start: usize,
-        insert: usize,
+        insert: InsertEncoding,
         pos: usize,
         candidate: TreeMatch,
         code: usize,
@@ -309,12 +309,12 @@ impl Search<'_> {
                 && code < 1 << DISTANCE_CODE_BITS
         );
         let copy_code = candidate.effective_length_code();
-        let command = ExplicitCommand::for_insert_and_copy_code(insert, copy_code, code == 0);
+        let (symbol, extra_bits) = insert.command(copy_code, code == 0);
         let mut cost = self.nodes[start].cost
-            + self.costs.commands[usize::from(command.symbol)]
-            + BIT * i64::from(command.extra_bit_count())
+            + self.costs.commands[usize::from(symbol)]
+            + BIT * i64::from(extra_bits)
             - self.literal_delta(pos, end);
-        if command.requires_distance() {
+        if symbol >= 128 {
             let dist = DistanceCode::for_code(
                 code,
                 self.config.direct_distance_codes(),
@@ -356,7 +356,7 @@ impl Search<'_> {
     fn consider_lengths(
         &mut self,
         start: usize,
-        insert: usize,
+        insert: InsertEncoding,
         pos: usize,
         candidate: TreeMatch,
         code: usize,
@@ -380,13 +380,12 @@ impl Search<'_> {
         let distance_cost = self.costs.distances[usize::from(dist.symbol)]
             + BIT * i64::from(dist.extra_bit_count());
         for length in min_length..=max_length {
-            let command = ExplicitCommand::for_insert_and_copy_code(insert, length, code == 0);
+            let (symbol, extra_bits) = insert.command(length, code == 0);
             let end = pos + length;
-            let mut cost = base_cost
-                + self.costs.commands[usize::from(command.symbol)]
-                + BIT * i64::from(command.extra_bit_count())
-                - (self.literal_prefix_at(end) - base_literal);
-            if command.requires_distance() {
+            let mut cost =
+                base_cost + self.costs.commands[usize::from(symbol)] + BIT * i64::from(extra_bits)
+                    - (self.literal_prefix_at(end) - base_literal);
+            if symbol >= 128 {
                 cost += distance_cost;
             }
             if cost >= self.nodes[end].cost {
@@ -509,21 +508,26 @@ pub(super) fn parse(
         Pass::Refine => (4, 64, 16, 4),
         Pass::Small => (2, 16, 16, 2),
     };
-    let mut frontier = Vec::with_capacity(width + 1);
+    let mut frontier = [0_usize; 4];
 
     for base in (start..input.len()).step_by(HORIZON) {
         let length = (input.len() - base).min(HORIZON);
         search.reset(base, length, recent);
         let pending = base - result.tail_start;
-        frontier.clear();
+        let mut frontier_len = 0_usize;
         let mut pos = 0;
         while pos + 2 <= length {
             let cost = search.nodes[pos].cost;
             if cost != i64::MAX {
-                let index = frontier.partition_point(|&i: &usize| search.nodes[i].cost < cost);
+                let index =
+                    frontier[..frontier_len].partition_point(|&i| search.nodes[i].cost < cost);
                 if index < width {
-                    frontier.insert(index, pos);
-                    frontier.truncate(width);
+                    let new_len = (frontier_len + 1).min(width);
+                    for slot in (index + 1..new_len).rev() {
+                        frontier[slot] = frontier[slot - 1];
+                    }
+                    frontier[index] = pos;
+                    frontier_len = new_len;
                 }
             }
             let absolute = base + pos;
@@ -538,8 +542,9 @@ pub(super) fn parse(
                 config.max_distance(),
                 short_scan,
             );
-            for &from in &frontier {
+            for &from in &frontier[..frontier_len] {
                 let insert = pos - from + if from == 0 { pending } else { 0 };
+                let insert_encoding = InsertEncoding::new(insert);
                 let mut cache = RecentDistances::default();
                 cache.restore(search.nodes[from].recent().map(|d| d as usize));
                 // Short codes can make a closer, shorter match cheaper than
@@ -566,7 +571,7 @@ pub(super) fn parse(
                     if len >= 2 {
                         search.consider(
                             from,
-                            insert,
+                            insert_encoding,
                             pos,
                             TreeMatch::lz77(distance, len),
                             cache.compute_code(distance, backward),
@@ -579,9 +584,9 @@ pub(super) fn parse(
                     // Only LZ copies can stop early. A dictionary transform
                     // must emit the full transformed word, even at the tail.
                     if m.length_code == 0 && m.length <= 64 {
-                        search.consider_lengths(from, insert, pos, m, code, min_length);
+                        search.consider_lengths(from, insert_encoding, pos, m, code, min_length);
                     } else {
-                        search.consider(from, insert, pos, m, code);
+                        search.consider(from, insert_encoding, pos, m, code);
                     }
                     min_length = m.length + 1;
                 }
