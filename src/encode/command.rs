@@ -40,6 +40,7 @@ pub(super) struct ExplicitCommand {
 }
 
 impl InsertCommand {
+    #[inline(always)]
     pub(super) fn for_length(length: usize) -> Self {
         let insert = INSERT.encode(length);
         let copy = COPY.encode(4);
@@ -123,6 +124,7 @@ impl ExplicitCommand {
         Self::for_insert_and_copy_code(insert_length, copy_length, false)
     }
 
+    #[inline(always)]
     pub(super) fn for_insert_and_copy_code(
         insert_length: usize,
         copy_length_code: usize,

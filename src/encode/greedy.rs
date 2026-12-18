@@ -52,6 +52,49 @@ struct EncodedMatch {
     distance: Option<DistanceCode>,
 }
 
+#[inline(always)]
+fn encode_match(
+    parsed: &MatchCommand,
+    direct_distance_codes: u16,
+    distance_postfix_bits: u8,
+) -> EncodedMatch {
+    let command = ExplicitCommand::for_insert_and_copy_code(
+        parsed.insert_length as usize,
+        parsed.copy_length_code as usize,
+        parsed.distance_code == 0,
+    );
+    let distance = command.requires_distance().then(|| {
+        DistanceCode::for_code(
+            parsed.distance_code as usize,
+            direct_distance_codes,
+            distance_postfix_bits,
+        )
+    });
+    EncodedMatch {
+        insert_start: parsed.insert_start,
+        insert_length: parsed.insert_length,
+        command,
+        distance,
+    }
+}
+
+#[inline(always)]
+fn increment_frequency(frequencies: &mut [usize], symbol: usize) {
+    debug_assert!(symbol < frequencies.len());
+    // SAFETY: callers only pass symbols within the alphabet-sized table.
+    unsafe {
+        *frequencies.get_unchecked_mut(symbol) += 1;
+    }
+}
+
+#[inline(always)]
+fn add_literal_frequencies(frequencies: &mut [usize], bytes: &[u8]) {
+    debug_assert_eq!(frequencies.len(), usize::from(LITERAL_ALPHABET_SIZE));
+    for &byte in bytes {
+        increment_frequency(frequencies, usize::from(byte));
+    }
+}
+
 #[derive(Debug)]
 struct LiteralContextPlan {
     count: usize,
@@ -133,17 +176,21 @@ fn build_bundle(
         .sum::<usize>()
         + tail_length;
     let command_count = commands.len() + usize::from(tail_length != 0);
-    let distance_count = commands
-        .iter()
-        .filter(|parsed| {
-            ExplicitCommand::for_insert_and_copy_code(
-                parsed.insert_length as usize,
-                parsed.copy_length_code as usize,
-                parsed.distance_code == 0,
-            )
-            .requires_distance()
-        })
-        .count();
+    let mut distance_count = if single_tree {
+        0
+    } else {
+        commands
+            .iter()
+            .filter(|parsed| {
+                ExplicitCommand::for_insert_and_copy_code(
+                    parsed.insert_length as usize,
+                    parsed.copy_length_code as usize,
+                    parsed.distance_code == 0,
+                )
+                .requires_distance()
+            })
+            .count()
+    };
 
     let mut literal_splitter = (!single_tree).then(|| {
         if literal_context.count == 1 {
@@ -161,58 +208,61 @@ fn build_bundle(
     let mut distance_frequencies = vec![0_usize; usize::from(distance_alphabet)];
     let mut encoded = Vec::with_capacity(commands.len());
 
-    for parsed in commands {
-        let command = ExplicitCommand::for_insert_and_copy_code(
-            parsed.insert_length as usize,
-            parsed.copy_length_code as usize,
-            parsed.distance_code == 0,
-        );
-        let distance = command.requires_distance().then(|| {
-            DistanceCode::for_code(
-                parsed.distance_code as usize,
-                direct_distance_codes,
-                distance_postfix_bits,
-            )
-        });
-        command_frequencies[usize::from(command.symbol)] += 1;
-        if let Some(splitter) = command_splitter.as_mut() {
-            splitter.add_symbol(usize::from(command.symbol));
-        }
-        if let Some(distance) = distance {
-            distance_frequencies[usize::from(distance.symbol)] += 1;
-            if let Some(splitter) = distance_splitter.as_mut() {
-                splitter.add_symbol(usize::from(distance.symbol));
-            }
-        }
-        let start = parsed.insert_start as usize;
-        let end = start + parsed.insert_length as usize;
-        if let Some(splitter) = literal_splitter.as_mut() {
-            collect_literals(
-                input,
-                start,
-                end,
-                &literal_context,
-                &mut literal_frequencies,
-                splitter,
+    if single_tree {
+        for parsed in commands {
+            let match_encoding = encode_match(parsed, direct_distance_codes, distance_postfix_bits);
+            increment_frequency(
+                &mut command_frequencies,
+                usize::from(match_encoding.command.symbol),
             );
-        } else {
-            for &byte in &input[start..end] {
-                literal_frequencies[usize::from(byte)] += 1;
+            if let Some(distance) = match_encoding.distance {
+                distance_count += 1;
+                increment_frequency(&mut distance_frequencies, usize::from(distance.symbol));
             }
+            let start = parsed.insert_start as usize;
+            let end = start + parsed.insert_length as usize;
+            add_literal_frequencies(&mut literal_frequencies, &input[start..end]);
+            encoded.push(match_encoding);
         }
-        encoded.push(EncodedMatch {
-            insert_start: parsed.insert_start,
-            insert_length: parsed.insert_length,
-            command,
-            distance,
-        });
+    } else {
+        for parsed in commands {
+            let match_encoding = encode_match(parsed, direct_distance_codes, distance_postfix_bits);
+            increment_frequency(
+                &mut command_frequencies,
+                usize::from(match_encoding.command.symbol),
+            );
+            if let Some(splitter) = command_splitter.as_mut() {
+                splitter.add_symbol(usize::from(match_encoding.command.symbol));
+            }
+            if let Some(distance) = match_encoding.distance {
+                increment_frequency(&mut distance_frequencies, usize::from(distance.symbol));
+                if let Some(splitter) = distance_splitter.as_mut() {
+                    splitter.add_symbol(usize::from(distance.symbol));
+                }
+            }
+            let start = parsed.insert_start as usize;
+            let end = start + parsed.insert_length as usize;
+            if let Some(splitter) = literal_splitter.as_mut() {
+                collect_literals(
+                    input,
+                    start,
+                    end,
+                    &literal_context,
+                    &mut literal_frequencies,
+                    splitter,
+                );
+            } else {
+                add_literal_frequencies(&mut literal_frequencies, &input[start..end]);
+            }
+            encoded.push(match_encoding);
+        }
     }
 
     let tail_command = if tail_length == 0 {
         None
     } else {
         let command = InsertCommand::for_length(tail_length);
-        command_frequencies[usize::from(command.symbol)] += 1;
+        increment_frequency(&mut command_frequencies, usize::from(command.symbol));
         if let Some(splitter) = command_splitter.as_mut() {
             splitter.add_symbol(usize::from(command.symbol));
         }
@@ -226,9 +276,7 @@ fn build_bundle(
                 splitter,
             );
         } else {
-            for &byte in &input[tail_start..chunk_end] {
-                literal_frequencies[usize::from(byte)] += 1;
-            }
+            add_literal_frequencies(&mut literal_frequencies, &input[tail_start..chunk_end]);
         }
         Some(command)
     };

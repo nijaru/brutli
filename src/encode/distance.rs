@@ -114,6 +114,7 @@ impl DistanceCode {
         }
     }
 
+    #[inline(always)]
     pub(super) fn for_code(code: usize, direct_codes: u16, postfix_bits: u8) -> Self {
         if code < usize::from(SHORT_CODE_COUNT) {
             return Self::for_short_symbol(code as u16);
