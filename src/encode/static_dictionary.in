@@ -664,17 +664,22 @@ impl MatchTable {
         }
     }
 
-    fn collect(self, max_backward: usize, max_distance: usize) -> Vec<DictionaryMatch> {
-        let mut result = Vec::new();
+    fn emit(
+        self,
+        max_backward: usize,
+        max_distance: usize,
+        min_length: usize,
+        mut emit: impl FnMut(DictionaryMatch),
+    ) {
         for (len, &value) in self.packed.iter().enumerate() {
-            if value == u32::MAX {
+            if len < min_length || value == u32::MAX {
                 continue;
             }
             let code = (value >> 5) as usize;
             let len_code = (value & 31) as usize;
             let distance = max_backward + 1 + code;
             if distance <= max_distance {
-                result.push(DictionaryMatch {
+                emit(DictionaryMatch {
                     length: len,
                     length_code: len_code,
                     distance,
@@ -682,7 +687,6 @@ impl MatchTable {
                 });
             }
         }
-        result
     }
 }
 
@@ -694,6 +698,7 @@ impl DictionarySearch {
     /// upstream's `min_length` parameter; callers additionally filter the
     /// returned lengths (the H10 matcher passes `max(4, best_len + 1)`).
     /// Distances are wire distances: `max_backward + 1 + code`.
+    #[cfg(test)]
     pub(super) fn find_all(
         &mut self,
         input: &[u8],
@@ -703,13 +708,36 @@ impl DictionarySearch {
         max_backward: usize,
         max_distance: usize,
     ) -> Vec<DictionaryMatch> {
+        let mut result = Vec::new();
+        self.find_all_each(
+            input,
+            position,
+            min_length,
+            max_length,
+            max_backward,
+            max_distance,
+            |found| result.push(found),
+        );
+        result
+    }
+
+    pub(super) fn find_all_each(
+        &mut self,
+        input: &[u8],
+        position: usize,
+        min_length: usize,
+        max_length: usize,
+        max_backward: usize,
+        max_distance: usize,
+        emit: impl FnMut(DictionaryMatch),
+    ) {
         let tail = &input[position..];
         if tail.len() < MIN_WORD_LENGTH {
-            return Vec::new();
+            return;
         }
         let data = &tail[..tail.len().min(max_length)];
         if data.len() < MIN_WORD_LENGTH {
-            return Vec::new();
+            return;
         }
 
         let table = DICTIONARY_LUT.get_or_init(build_lut);
@@ -932,7 +960,7 @@ impl DictionarySearch {
             }
         }
 
-        matches.collect(max_backward, max_distance)
+        matches.emit(max_backward, max_distance, min_length, emit);
     }
 }
 

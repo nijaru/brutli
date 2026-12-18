@@ -258,19 +258,16 @@ impl HashTree {
         // shadow the tree's longer matches or duplicate its lengths.
         if best_len < max_length {
             let minlen = (best_len + 1).max(4);
-            let found = self.dictionary.find_all(
+            self.dictionary.find_all_each(
                 input,
                 position,
                 minlen,
                 max_length,
                 max_backward,
                 max_distance,
-            );
-            matches.extend(
-                found
-                    .into_iter()
-                    .filter(|m| m.length >= minlen)
-                    .map(|m| TreeMatch::dictionary(m.distance, m.length, m.length_code)),
+                |m| {
+                    matches.push(TreeMatch::dictionary(m.distance, m.length, m.length_code));
+                },
             );
         }
 
