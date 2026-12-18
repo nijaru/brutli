@@ -167,6 +167,39 @@ impl BlockSplitEncoding {
         write_block_length(writer, length_code, self.split.lengths[0]);
     }
 
+    /// Exact bits written by block switches when consuming `symbols` symbols.
+    pub(super) fn switch_bits(&self, symbols: usize) -> usize {
+        if self.split.num_types == 1 || symbols == 0 {
+            return 0;
+        }
+        let type_code = self
+            .type_code
+            .as_ref()
+            .expect("multi-type split has a block-type code");
+        let length_code = self
+            .length_code
+            .as_ref()
+            .expect("multi-type split has a block-length code");
+        let mut calculator = BlockTypeCodeCalculator::new();
+        calculator.next(self.split.types[0]);
+        let mut consumed = 0_usize;
+        let mut remaining = self.split.lengths[0];
+        let mut index = 1_usize;
+        let mut bits = 0_usize;
+        while consumed + remaining < symbols {
+            consumed += remaining;
+            let block_type = self.split.types[index];
+            bits += usize::from(type_code.symbol_bit_len(calculator.next(block_type)));
+            let length = self.split.lengths[index];
+            let code = block_length_code(length);
+            bits +=
+                usize::from(length_code.symbol_bit_len(code.symbol)) + usize::from(code.extra_bits);
+            remaining = length;
+            index += 1;
+        }
+        bits
+    }
+
     pub(super) fn cursor(&self) -> BlockCursor<'_> {
         let mut type_calculator = BlockTypeCodeCalculator::new();
         type_calculator.next(self.split.types[0]);
@@ -990,5 +1023,30 @@ mod tests {
         let max_prefix = run_length_code_zeros(&mut transformed);
         assert!(max_prefix > 0);
         assert!(!transformed.is_empty());
+    }
+    #[test]
+    fn block_switch_bits_match_cursor_writes() {
+        let split = super::BlockSplit {
+            types: vec![0, 1, 0, 1],
+            lengths: vec![10, 5, 7, 5],
+            num_types: 2,
+        };
+        let encoding = super::BlockSplitEncoding::new(split).unwrap();
+        let mut header = super::BitWriter::default();
+        encoding.write_header(&mut header);
+        let header_bits = header.bit_len();
+        for symbols in [0, 1, 10, 11, 15, 16, 22, 26, 27] {
+            let mut writer = super::BitWriter::default();
+            encoding.write_header(&mut writer);
+            let mut cursor = encoding.cursor();
+            for _ in 0..symbols {
+                cursor.before_symbol(&mut writer);
+            }
+            assert_eq!(
+                encoding.switch_bits(symbols),
+                writer.bit_len() - header_bits,
+                "symbols={symbols}"
+            );
+        }
     }
 }

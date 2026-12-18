@@ -126,6 +126,13 @@ impl PrefixEncoding {
         let code = self.codes[usize::from(symbol)].expect("symbol exists in prefix code");
         writer.write_prefix(code.code, code.bits);
     }
+
+    #[inline(always)]
+    pub(super) fn symbol_bit_len(&self, symbol: u16) -> u8 {
+        self.codes[usize::from(symbol)]
+            .expect("symbol exists in prefix code")
+            .bits
+    }
 }
 
 /// Lengths of the canonical Huffman code for the given frequencies;

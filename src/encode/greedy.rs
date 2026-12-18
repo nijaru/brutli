@@ -81,6 +81,15 @@ struct EncodingBundle {
     splits: GreedySplits,
 }
 
+struct SplitEncoding {
+    literal_codes: Vec<PrefixEncoding>,
+    command_codes: Vec<PrefixEncoding>,
+    distance_codes: Vec<PrefixEncoding>,
+    literal_split: BlockSplitEncoding,
+    command_split: BlockSplitEncoding,
+    distance_split: BlockSplitEncoding,
+}
+
 /// Builds the histograms, block splits, and prefix codes for the chunk
 /// `[chunk_start, input.len())` of the stream `input`. `commands` holds the
 /// parse results for that range; the pending literal run `[tail_start,
@@ -289,67 +298,137 @@ impl EncodingBundle {
         }
     }
 
-    fn write_split(
-        &self,
-        writer: &mut BitWriter,
-        input: &[u8],
-        is_last: bool,
-        length: usize,
-    ) -> Option<()> {
+    fn prepare_split(&self) -> Option<SplitEncoding> {
         let GreedySplits {
             literal: literal_result,
             command: command_result,
             distance: distance_result,
         } = &self.splits;
-
         let literal_codes = prefix_codes(&literal_result.histograms, LITERAL_ALPHABET_SIZE)?;
         let command_codes = prefix_codes(&command_result.histograms, COMMAND_ALPHABET_SIZE)?;
         let distance_codes = prefix_codes(&distance_result.histograms, self.distance_alphabet)?;
         let literal_split = BlockSplitEncoding::new(literal_result.split.clone())?;
         let command_split = BlockSplitEncoding::new(command_result.split.clone())?;
         let distance_split = BlockSplitEncoding::new(distance_result.split.clone())?;
+        Some(SplitEncoding {
+            literal_codes,
+            command_codes,
+            distance_codes,
+            literal_split,
+            command_split,
+            distance_split,
+        })
+    }
 
+    fn write_split_header_and_trees(
+        &self,
+        writer: &mut BitWriter,
+        encoding: &SplitEncoding,
+        is_last: bool,
+        length: usize,
+    ) -> Option<()> {
         write_compressed_metablock_header(writer, length, is_last);
-        literal_split.write_header(writer);
-        command_split.write_header(writer);
-        distance_split.write_header(writer);
+        encoding.literal_split.write_header(writer);
+        encoding.command_split.write_header(writer);
+        encoding.distance_split.write_header(writer);
         writer.write_bits(u64::from(self.config.distance_postfix_bits()), 2); // NPOSTFIX
         // The wire field stores NDIRECT >> NPOSTFIX.
         writer.write_bits(
             u64::from(self.config.direct_distance_codes() >> self.config.distance_postfix_bits()),
             4,
         ); // NDIRECT
-        for _ in 0..literal_split.num_types() {
+        for _ in 0..encoding.literal_split.num_types() {
             writer.write_bits(self.literal_mode as u64, 2);
         }
         if self.literal_map.is_empty() {
-            write_trivial_context_map(writer, literal_codes.len(), 6)?;
+            write_trivial_context_map(writer, encoding.literal_codes.len(), 6)?;
         } else {
-            write_context_map(writer, &self.literal_map, literal_codes.len())?;
+            write_context_map(writer, &self.literal_map, encoding.literal_codes.len())?;
         }
-        write_trivial_context_map(writer, distance_codes.len(), 2)?;
+        write_trivial_context_map(writer, encoding.distance_codes.len(), 2)?;
 
-        for code in &literal_codes {
+        for code in &encoding.literal_codes {
             code.write_tree(writer, LITERAL_ALPHABET_SIZE);
         }
-        for code in &command_codes {
+        for code in &encoding.command_codes {
             code.write_tree(writer, COMMAND_ALPHABET_SIZE);
         }
-        for code in &distance_codes {
+        for code in &encoding.distance_codes {
             code.write_tree(writer, self.distance_alphabet);
         }
+        Some(())
+    }
 
-        let mut literal_cursor = literal_split.cursor();
-        let mut command_cursor = command_split.cursor();
-        let mut distance_cursor = distance_split.cursor();
+    fn split_data_bits(&self, encoding: &SplitEncoding) -> usize {
+        let GreedySplits {
+            literal: literal_result,
+            command: command_result,
+            distance: distance_result,
+        } = &self.splits;
+        let literal_symbol_bits = encoding
+            .literal_codes
+            .iter()
+            .zip(&literal_result.histograms)
+            .map(|(code, histogram)| code.data_bits(histogram))
+            .sum::<usize>();
+        let command_symbol_bits = encoding
+            .command_codes
+            .iter()
+            .zip(&command_result.histograms)
+            .map(|(code, histogram)| code.data_bits(histogram))
+            .sum::<usize>();
+        let distance_symbol_bits = encoding
+            .distance_codes
+            .iter()
+            .zip(&distance_result.histograms)
+            .map(|(code, histogram)| code.data_bits(histogram))
+            .sum::<usize>();
+        let literal_count = literal_result
+            .histograms
+            .iter()
+            .map(|histogram| histogram.iter().sum::<usize>())
+            .sum::<usize>();
+        let command_count = command_result
+            .histograms
+            .iter()
+            .map(|histogram| histogram.iter().sum::<usize>())
+            .sum::<usize>();
+        let distance_count = distance_result
+            .histograms
+            .iter()
+            .map(|histogram| histogram.iter().sum::<usize>())
+            .sum::<usize>();
+        let mut extras = 0_usize;
+        for encoded in &self.commands {
+            extras += usize::from(encoded.command.extra_bit_count());
+            if let Some(distance) = encoded.distance {
+                extras += usize::from(distance.extra_bit_count());
+            }
+        }
+        if let Some(command) = self.tail_command {
+            extras += usize::from(command.extra_bit_count());
+        }
+        literal_symbol_bits
+            + command_symbol_bits
+            + distance_symbol_bits
+            + extras
+            + encoding.literal_split.switch_bits(literal_count)
+            + encoding.command_split.switch_bits(command_count)
+            + encoding.distance_split.switch_bits(distance_count)
+    }
+
+    fn write_split_data(&self, writer: &mut BitWriter, input: &[u8], encoding: &SplitEncoding) {
+        let mut literal_cursor = encoding.literal_split.cursor();
+        let mut command_cursor = encoding.command_split.cursor();
+        let mut distance_cursor = encoding.distance_split.cursor();
         for encoded in &self.commands {
             let command_tree = command_cursor.before_symbol(writer);
-            command_codes[command_tree].write_symbol(writer, encoded.command.symbol);
+            encoding.command_codes[command_tree].write_symbol(writer, encoded.command.symbol);
             encoded.command.write_extra(writer);
             write_split_literal_range(
                 writer,
                 &mut literal_cursor,
-                &literal_codes,
+                &encoding.literal_codes,
                 input,
                 encoded.insert_start as usize,
                 (encoded.insert_start + encoded.insert_length) as usize,
@@ -360,19 +439,19 @@ impl EncodingBundle {
             );
             if let Some(distance) = encoded.distance {
                 let distance_tree = distance_cursor.before_symbol(writer);
-                distance_codes[distance_tree].write_symbol(writer, distance.symbol);
+                encoding.distance_codes[distance_tree].write_symbol(writer, distance.symbol);
                 distance.write_extra(writer);
             }
         }
 
         if let Some(command) = self.tail_command {
             let command_tree = command_cursor.before_symbol(writer);
-            command_codes[command_tree].write_symbol(writer, command.symbol);
+            encoding.command_codes[command_tree].write_symbol(writer, command.symbol);
             command.write_extra(writer);
             write_split_literal_range(
                 writer,
                 &mut literal_cursor,
-                &literal_codes,
+                &encoding.literal_codes,
                 input,
                 self.tail_start,
                 input.len(),
@@ -382,7 +461,19 @@ impl EncodingBundle {
                 },
             );
         }
+    }
 
+    #[cfg(test)]
+    fn write_split(
+        &self,
+        writer: &mut BitWriter,
+        input: &[u8],
+        is_last: bool,
+        length: usize,
+    ) -> Option<()> {
+        let encoding = self.prepare_split()?;
+        self.write_split_header_and_trees(writer, &encoding, is_last, length)?;
+        self.write_split_data(writer, input, &encoding);
         Some(())
     }
 
@@ -618,15 +709,30 @@ impl EncodingBundle {
         length: usize,
         prefix_bits: usize,
     ) {
-        let start = writer.checkpoint();
-        if self.write_split(writer, input, is_last, length).is_some() {
-            let split_bytes = (prefix_bits + writer.bits_since(&start)).div_ceil(8);
-            let single_bytes = (prefix_bits + self.single_body_bits(is_last, length)).div_ceil(8);
-            if split_bytes < single_bytes {
-                return;
-            }
+        if self.literal_map.is_empty()
+            && self.splits.literal.split.num_types() == 1
+            && self.splits.command.split.num_types() == 1
+            && self.splits.distance.split.num_types() == 1
+        {
+            self.write_single(writer, input, is_last, length);
+            return;
         }
-        writer.rewind(start);
+        let single_bytes = (prefix_bits + self.single_body_bits(is_last, length)).div_ceil(8);
+        if let Some(encoding) = self.prepare_split() {
+            let start = writer.checkpoint();
+            if self
+                .write_split_header_and_trees(writer, &encoding, is_last, length)
+                .is_some()
+            {
+                let split_bits = writer.bits_since(&start) + self.split_data_bits(&encoding);
+                let split_bytes = (prefix_bits + split_bits).div_ceil(8);
+                if split_bytes < single_bytes {
+                    self.write_split_data(writer, input, &encoding);
+                    return;
+                }
+            }
+            writer.rewind(start);
+        }
         self.write_single(writer, input, is_last, length);
     }
 }
