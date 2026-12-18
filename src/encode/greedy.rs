@@ -615,6 +615,13 @@ impl EncodingBundle {
             costs
         };
         let mut costs = prices(&self);
+        if config.quality() == 10 {
+            let literals = self.literal_frequencies.iter().sum::<usize>();
+            let commands = self.command_frequencies.iter().sum::<usize>();
+            if literals * 100 <= commands * 135 {
+                costs.blend_command_prices();
+            }
+        }
         let mut best = self;
         let mut bits = size(&best);
         let mut distances = None;

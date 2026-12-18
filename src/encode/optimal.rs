@@ -29,6 +29,14 @@ const PREVIOUS_MASK: u64 = (1 << PREVIOUS_BITS) - 1;
 const RECENT_BITS: u32 = 24;
 const RECENT_MASK: u32 = (1 << RECENT_BITS) - 1;
 
+static ANALYTIC_COMMAND_PRICES: std::sync::OnceLock<[i64; 704]> = std::sync::OnceLock::new();
+
+fn analytic_command_prices() -> &'static [i64; 704] {
+    ANALYTIC_COMMAND_PRICES.get_or_init(|| {
+        std::array::from_fn(|symbol| ((11.0 + symbol as f64).log2() * BIT as f64).round() as i64)
+    })
+}
+
 pub(super) struct Costs {
     literals: Vec<i64>,
     contexts: Option<[u8; 64]>,
@@ -56,6 +64,15 @@ impl Costs {
         self.contexts = Some(map);
         self.context_mode = mode;
         self.literals = histograms.iter().flat_map(|h| prices(h)).collect();
+    }
+
+    /// Smoothes greedy command-frequency prices toward the upstream analytic
+    /// prior, which helps when greedy commands poorly predict the optimal parse.
+    pub(super) fn blend_command_prices(&mut self) {
+        let analytic = analytic_command_prices();
+        for (cost, prior) in self.commands.iter_mut().zip(analytic.iter()) {
+            *cost = (*cost * 40 + *prior * 60) / 100;
+        }
     }
 
     pub(super) fn new(literals: &[usize], commands: &[usize], distances: &[usize]) -> Self {
