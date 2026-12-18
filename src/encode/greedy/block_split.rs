@@ -213,35 +213,69 @@ impl BlockSplitEncoding {
 }
 
 impl BlockCursor<'_> {
+    fn switch_block(&mut self, writer: &mut BitWriter) {
+        self.block_index += 1;
+        let block_type = self.encoding.split.types[self.block_index];
+        let type_symbol = self.type_calculator.next(block_type);
+        self.encoding
+            .type_code
+            .as_ref()
+            .expect("multi-type split has a block-type code")
+            .write_symbol(writer, type_symbol);
+        let length = self.encoding.split.lengths[self.block_index];
+        write_block_length(
+            writer,
+            self.encoding
+                .length_code
+                .as_ref()
+                .expect("multi-type split has a block-length code"),
+            length,
+        );
+        self.remaining = length;
+    }
+
     #[inline(always)]
     pub(super) fn before_symbol(&mut self, writer: &mut BitWriter) -> usize {
         if self.encoding.split.num_types == 1 {
             return 0;
         }
-
         if self.remaining == 0 {
-            self.block_index += 1;
-            let block_type = self.encoding.split.types[self.block_index];
-            let type_symbol = self.type_calculator.next(block_type);
-            self.encoding
-                .type_code
-                .as_ref()
-                .expect("multi-type split has a block-type code")
-                .write_symbol(writer, type_symbol);
-            let length = self.encoding.split.lengths[self.block_index];
-            write_block_length(
-                writer,
-                self.encoding
-                    .length_code
-                    .as_ref()
-                    .expect("multi-type split has a block-length code"),
-                length,
-            );
-            self.remaining = length;
+            self.switch_block(writer);
         }
-
         self.remaining -= 1;
         usize::from(self.encoding.split.types[self.block_index])
+    }
+
+    /// Writes a literal run without per-symbol block-cursor checks. A single
+    /// block type never switches, so its cursor state can be left untouched.
+    #[inline]
+    pub(super) fn write_plain_literals(
+        &mut self,
+        writer: &mut BitWriter,
+        codes: &[PrefixEncoding],
+        literals: &[u8],
+    ) {
+        if self.encoding.split.num_types == 1 {
+            let code = &codes[0];
+            for &literal in literals {
+                code.write_symbol(writer, u16::from(literal));
+            }
+            return;
+        }
+        let mut offset = 0_usize;
+        while offset < literals.len() {
+            if self.remaining == 0 {
+                self.switch_block(writer);
+            }
+            let block_type = usize::from(self.encoding.split.types[self.block_index]);
+            let count = self.remaining.min(literals.len() - offset);
+            let code = &codes[block_type];
+            for &literal in &literals[offset..offset + count] {
+                code.write_symbol(writer, u16::from(literal));
+            }
+            self.remaining -= count;
+            offset += count;
+        }
     }
 }
 
@@ -331,6 +365,23 @@ impl GreedyBlockSplitter {
             last_histogram_totals: [0, 0],
             last_entropy: [0.0, 0.0],
             merge_last_count: 0,
+        }
+    }
+
+    /// Fold a plain literal run into frequencies and the single-context
+    /// block splitter without per-symbol generic context overhead.
+    #[inline(always)]
+    pub(super) fn add_literal_run(&mut self, literals: &[u8], frequencies: &mut [usize]) {
+        debug_assert_eq!(self.context_count, 1);
+        debug_assert_eq!(self.symbol_alphabet_size, 256);
+        for &literal in literals {
+            let symbol = usize::from(literal);
+            frequencies[symbol] += 1;
+            self.histograms[self.current_histogram][symbol] += 1;
+            self.block_size += 1;
+            if self.block_size == self.target_block_size {
+                self.finish_block(false);
+            }
         }
     }
 

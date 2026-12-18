@@ -240,17 +240,6 @@ struct SearchLimits {
     search_depth: usize,
 }
 
-impl SearchResult {
-    const fn new() -> Self {
-        Self {
-            length: 0,
-            length_code: 0,
-            distance: 0,
-            score: MIN_SCORE,
-        }
-    }
-}
-
 #[derive(Debug)]
 struct QualityFiveHasher {
     counts: Vec<u16>,
@@ -270,11 +259,11 @@ impl QualityFiveHasher {
     #[inline(always)]
     fn store(&mut self, input: &[u8], position: usize) {
         let key = hash4(input, position);
-        let count = usize::from(self.counts[key]);
-        let offset = (key << BLOCK_BITS) + (count & BLOCK_MASK);
+        let count = self.count_at(key);
+        let offset = (key << BLOCK_BITS) + (usize::from(count) & BLOCK_MASK);
         // SAFETY: offset is key << 4 plus a 4-bit slot index, in bounds.
         unsafe { self.buckets.get_unchecked_mut(offset) }.write(position as u32);
-        self.counts[key] = self.counts[key].wrapping_add(1);
+        self.increment_count(key, count);
     }
 
     #[inline(always)]
@@ -293,6 +282,20 @@ impl QualityFiveHasher {
         // `offset` derives from a 15-bit hash and a 4-bit slot index, so it is
         // always within the bucket allocation.
         unsafe { *self.buckets.get_unchecked(offset).assume_init_ref() as usize }
+    }
+
+    #[inline(always)]
+    fn count_at(&self, key: usize) -> u16 {
+        // SAFETY: `key` is a 15-bit hash-bucket index.
+        unsafe { *self.counts.get_unchecked(key) }
+    }
+
+    #[inline(always)]
+    fn increment_count(&mut self, key: usize, count: u16) {
+        // SAFETY: `key` is a 15-bit hash-bucket index.
+        unsafe {
+            *self.counts.get_unchecked_mut(key) = count.wrapping_add(1);
+        }
     }
 
     fn remap_positions(&mut self, dropped: usize) {
@@ -326,19 +329,26 @@ impl QualityFiveHasher {
         limits: SearchLimits,
     ) -> SearchResult {
         let key = hash4(input, position);
-        let count = usize::from(self.counts[key]);
+        let count = self.count_at(key);
+        let usize_count = usize::from(count);
         let bucket_start = key << BLOCK_BITS;
-        let mut result = SearchResult::new();
         let mut best_length = 0_usize;
         let mut best_score = MIN_SCORE;
+        let mut best_distance = 0_usize;
 
         macro_rules! check_recent_distance {
             ($index:literal) => {{
                 let backward = recent_distances[$index];
-                if backward != 0 && backward <= position && backward <= limits.max_backward {
+                debug_assert!(limits.max_backward <= position);
+                if backward != 0 && backward <= limits.max_backward {
                     let previous = position - backward;
+                    // SAFETY: when the first side is false both indices lie
+                    // before `position + max_length`, within `input`.
                     if best_length >= max_length
-                        || input[position + best_length] == input[previous + best_length]
+                        || unsafe {
+                            *input.get_unchecked(position + best_length)
+                                == *input.get_unchecked(previous + best_length)
+                        }
                     {
                         let length = match_length(input, previous, position, max_length);
                         if length >= 3 || (length == 2 && $index < 2) {
@@ -350,12 +360,7 @@ impl QualityFiveHasher {
                                 if best_score < score {
                                     best_score = score;
                                     best_length = length;
-                                    result = SearchResult {
-                                        length,
-                                        length_code: length,
-                                        distance: backward,
-                                        score,
-                                    };
+                                    best_distance = backward;
                                 }
                             }
                         }
@@ -369,8 +374,8 @@ impl QualityFiveHasher {
         check_recent_distance!(2);
         check_recent_distance!(3);
 
-        let oldest = count.saturating_sub(limits.search_depth.min(BLOCK_SIZE));
-        for index in (oldest..count).rev() {
+        let oldest = usize_count.saturating_sub(limits.search_depth.min(BLOCK_SIZE));
+        for index in (oldest..usize_count).rev() {
             let previous = self.bucket_position(bucket_start + (index & BLOCK_MASK));
             if previous == NO_POSITION as usize {
                 continue;
@@ -396,22 +401,23 @@ impl QualityFiveHasher {
                 if best_score < score {
                     best_score = score;
                     best_length = length;
-                    result = SearchResult {
-                        length,
-                        length_code: length,
-                        distance: backward,
-                        score,
-                    };
+                    best_distance = backward;
                 }
             }
         }
 
-        let offset = bucket_start + (count & BLOCK_MASK);
+        let offset = bucket_start + (usize_count & BLOCK_MASK);
         // SAFETY: offset is key << 4 plus a 4-bit slot index, in bounds.
         unsafe { self.buckets.get_unchecked_mut(offset) }.write(position as u32);
-        self.counts[key] = self.counts[key].wrapping_add(1);
+        self.increment_count(key, count);
 
-        if result.score == MIN_SCORE
+        let mut result = SearchResult {
+            length: best_length,
+            length_code: best_length,
+            distance: best_distance,
+            score: best_score,
+        };
+        if best_score == MIN_SCORE
             && let Some(found) = self.dictionary.find(
                 input,
                 position,

@@ -9,8 +9,20 @@ const HUFFMAN_SHELL_GAPS: [usize; 6] = [132, 57, 23, 10, 4, 1];
 
 #[derive(Debug, Clone, Copy)]
 struct SymbolCode {
-    code: u16,
+    reversed: u16,
     bits: u8,
+}
+
+impl SymbolCode {
+    #[inline(always)]
+    fn new(code: u16, bits: u8) -> Self {
+        let reversed = if bits == 0 {
+            0
+        } else {
+            code.reverse_bits() >> (u16::BITS as u8 - bits)
+        };
+        Self { reversed, bits }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -72,7 +84,7 @@ impl PrefixEncoding {
             let mut codes = vec![None; frequencies.len()];
             for (index, &symbol) in simple_symbols[..symbol_count].iter().enumerate() {
                 let (code, bits) = simple_symbol_code(index, symbol_count);
-                codes[usize::from(symbol)] = Some(SymbolCode { code, bits });
+                codes[usize::from(symbol)] = Some(SymbolCode::new(code, bits));
             }
             return Some(Self {
                 simple_symbols,
@@ -124,7 +136,7 @@ impl PrefixEncoding {
     #[inline(always)]
     pub(super) fn write_symbol(&self, writer: &mut BitWriter, symbol: u16) {
         let code = self.codes[usize::from(symbol)].expect("symbol exists in prefix code");
-        writer.write_prefix(code.code, code.bits);
+        writer.write_bits(u64::from(code.reversed), code.bits);
     }
 
     #[inline(always)]
@@ -395,7 +407,7 @@ fn write_complex_prefix_code(writer: &mut BitWriter, lengths: &[u8]) {
     for token in tokens {
         let code = code_length_codes[usize::from(token.symbol)]
             .expect("code-length token is present in its prefix code");
-        writer.write_prefix(code.code, code.bits);
+        writer.write_bits(u64::from(code.reversed), code.bits);
         match token.symbol {
             16 => writer.write_bits(u64::from(token.extra), 2),
             17 => writer.write_bits(u64::from(token.extra), 3),
@@ -571,7 +583,7 @@ fn code_length_code(frequencies: &[usize; 18]) -> ([u8; 18], [Option<SymbolCode>
             .iter()
             .position(|&frequency| frequency != 0)
             .expect("code-length token exists");
-        codes[symbol] = Some(SymbolCode { code: 0, bits: 0 });
+        codes[symbol] = Some(SymbolCode::new(0, 0));
     }
     (lengths, codes)
 }
@@ -634,7 +646,7 @@ fn canonical_codes(lengths: &[u8]) -> Vec<Option<SymbolCode>> {
             let bits = usize::from(length);
             let code = next_code[bits];
             next_code[bits] += 1;
-            Some(SymbolCode { code, bits: length })
+            Some(SymbolCode::new(code, length))
         })
         .collect()
 }

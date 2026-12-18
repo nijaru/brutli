@@ -194,6 +194,21 @@ fn match_length(input: &[u8], a: usize, b: usize, limit: usize) -> usize {
     let left = unsafe { input.as_ptr().add(a) };
     let right = unsafe { input.as_ptr().add(b) };
     let mut offset = 0_usize;
+    while offset + 16 <= limit {
+        let left0 = u64::from_le(unsafe { left.add(offset).cast::<u64>().read_unaligned() });
+        let right0 = u64::from_le(unsafe { right.add(offset).cast::<u64>().read_unaligned() });
+        let difference0 = left0 ^ right0;
+        if difference0 != 0 {
+            return offset + difference0.trailing_zeros() as usize / 8;
+        }
+        let left1 = u64::from_le(unsafe { left.add(offset + 8).cast::<u64>().read_unaligned() });
+        let right1 = u64::from_le(unsafe { right.add(offset + 8).cast::<u64>().read_unaligned() });
+        let difference1 = left1 ^ right1;
+        if difference1 != 0 {
+            return offset + 8 + difference1.trailing_zeros() as usize / 8;
+        }
+        offset += 16;
+    }
     while offset + 8 <= limit {
         let x = u64::from_le(unsafe { left.add(offset).cast::<u64>().read_unaligned() });
         let y = u64::from_le(unsafe { right.add(offset).cast::<u64>().read_unaligned() });

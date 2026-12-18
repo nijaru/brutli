@@ -304,9 +304,21 @@ impl EncodingBundle {
             command: command_result,
             distance: distance_result,
         } = &self.splits;
-        let literal_codes = prefix_codes(&literal_result.histograms, LITERAL_ALPHABET_SIZE)?;
-        let command_codes = prefix_codes(&command_result.histograms, COMMAND_ALPHABET_SIZE)?;
-        let distance_codes = prefix_codes(&distance_result.histograms, self.distance_alphabet)?;
+        let literal_codes = if literal_result.histograms.len() == 1 && self.literal_map.is_empty() {
+            vec![self.literal_code.clone()]
+        } else {
+            prefix_codes(&literal_result.histograms, LITERAL_ALPHABET_SIZE)?
+        };
+        let command_codes = if command_result.histograms.len() == 1 {
+            vec![self.command_code.clone()]
+        } else {
+            prefix_codes(&command_result.histograms, COMMAND_ALPHABET_SIZE)?
+        };
+        let distance_codes = if distance_result.histograms.len() == 1 {
+            vec![self.distance_code.clone()]
+        } else {
+            prefix_codes(&distance_result.histograms, self.distance_alphabet)?
+        };
         let literal_split = BlockSplitEncoding::new(literal_result.split.clone())?;
         let command_split = BlockSplitEncoding::new(command_result.split.clone())?;
         let distance_split = BlockSplitEncoding::new(distance_result.split.clone())?;
@@ -990,10 +1002,7 @@ fn collect_literals(
     splitter: &mut GreedyBlockSplitter,
 ) {
     if context_plan.count == 1 {
-        for &literal in &input[start..end] {
-            frequencies[usize::from(literal)] += 1;
-            splitter.add_symbol(usize::from(literal));
-        }
+        splitter.add_literal_run(&input[start..end], frequencies);
     } else {
         for position in start..end {
             let literal = input[position];
@@ -1058,10 +1067,7 @@ fn write_split_literal_range(
     model: LiteralModel<'_>,
 ) {
     if model.map.is_empty() {
-        for &literal in &input[start..end] {
-            let block_type = cursor.before_symbol(writer);
-            codes[block_type].write_symbol(writer, u16::from(literal));
-        }
+        cursor.write_plain_literals(writer, codes, &input[start..end]);
     } else {
         for position in start..end {
             let block_type = cursor.before_symbol(writer);
