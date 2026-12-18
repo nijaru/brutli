@@ -157,6 +157,56 @@ impl Search<'_> {
         };
     }
 
+    #[inline(always)]
+    fn consider_lengths(
+        &mut self,
+        start: usize,
+        insert: usize,
+        pos: usize,
+        distance: usize,
+        code: usize,
+        min_length: usize,
+        max_length: usize,
+    ) {
+        let start_node = self.nodes[start];
+        let base_cost = start_node.cost;
+        let base_literal = self.literal_cost[pos];
+        let mut recent = start_node.recent;
+        if code != 0 {
+            recent.copy_within(..3, 1);
+            recent[0] = distance as u32;
+        }
+        let dist = DistanceCode::for_code(
+            code,
+            self.config.direct_distance_codes(),
+            self.config.distance_postfix_bits(),
+        );
+        let distance_cost = self.costs.distances[usize::from(dist.symbol)]
+            + BIT * i64::from(dist.extra_bit_count());
+        for length in min_length..=max_length {
+            let command = ExplicitCommand::for_insert_and_copy_code(insert, length, code == 0);
+            let end = pos + length;
+            let mut cost = base_cost
+                + self.costs.commands[usize::from(command.symbol)]
+                + BIT * i64::from(command.extra_bit_count())
+                - i64::from(self.literal_cost[end] - base_literal);
+            if command.requires_distance() {
+                cost += distance_cost;
+            }
+            if cost >= self.nodes[end].cost {
+                continue;
+            }
+            self.nodes[end] = Node {
+                cost,
+                previous: start as u32,
+                distance: distance as u32,
+                distance_code: code as u32,
+                length_and_code: length as u32,
+                recent,
+            };
+        }
+    }
+
     fn trace(&self, result: &mut Parse, base: usize) -> [usize; 4] {
         let length = self.nodes.len() - 1;
         let pending = base - result.tail_start;
@@ -319,17 +369,12 @@ pub(super) fn parse(
                     // Only LZ copies can stop early. A dictionary transform
                     // must emit the full transformed word, even at the tail.
                     if m.length_code == 0 && m.length <= 64 {
-                        for len in min_length..m.length {
-                            search.consider(
-                                from,
-                                insert,
-                                pos,
-                                TreeMatch::lz77(m.distance, len),
-                                code,
-                            );
-                        }
+                        search.consider_lengths(
+                            from, insert, pos, m.distance, code, min_length, m.length,
+                        );
+                    } else {
+                        search.consider(from, insert, pos, m, code);
                     }
-                    search.consider(from, insert, pos, m, code);
                     min_length = m.length + 1;
                 }
             }
