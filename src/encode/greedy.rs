@@ -207,9 +207,22 @@ fn build_bundle(
     seed_empty_histogram(&mut literal_frequencies);
     seed_empty_histogram(&mut distance_frequencies);
 
-    let literal_code = PrefixEncoding::from_frequencies(&literal_frequencies)?;
-    let command_code = PrefixEncoding::from_frequencies(&command_frequencies)?;
-    let distance_code = PrefixEncoding::from_frequencies(&distance_frequencies)?;
+    let optimize = config.quality() >= 4;
+    let literal_code = if optimize {
+        PrefixEncoding::from_histogram(&literal_frequencies)?
+    } else {
+        PrefixEncoding::from_frequencies(&literal_frequencies)?
+    };
+    let command_code = if optimize {
+        PrefixEncoding::from_histogram(&command_frequencies)?
+    } else {
+        PrefixEncoding::from_frequencies(&command_frequencies)?
+    };
+    let distance_code = if optimize {
+        PrefixEncoding::from_histogram(&distance_frequencies)?
+    } else {
+        PrefixEncoding::from_frequencies(&distance_frequencies)?
+    };
 
     Some(EncodingBundle {
         config,
@@ -304,20 +317,25 @@ impl EncodingBundle {
             command: command_result,
             distance: distance_result,
         } = &self.splits;
+        let optimize = self.config.quality() >= 4;
         let literal_codes = if literal_result.histograms.len() == 1 && self.literal_map.is_empty() {
             vec![self.literal_code.clone()]
         } else {
-            prefix_codes(&literal_result.histograms, LITERAL_ALPHABET_SIZE)?
+            prefix_codes(&literal_result.histograms, LITERAL_ALPHABET_SIZE, optimize)?
         };
         let command_codes = if command_result.histograms.len() == 1 {
             vec![self.command_code.clone()]
         } else {
-            prefix_codes(&command_result.histograms, COMMAND_ALPHABET_SIZE)?
+            prefix_codes(&command_result.histograms, COMMAND_ALPHABET_SIZE, optimize)?
         };
         let distance_codes = if distance_result.histograms.len() == 1 {
             vec![self.distance_code.clone()]
         } else {
-            prefix_codes(&distance_result.histograms, self.distance_alphabet)?
+            prefix_codes(
+                &distance_result.histograms,
+                self.distance_alphabet,
+                optimize,
+            )?
         };
         let literal_split = BlockSplitEncoding::new(literal_result.split.clone())?;
         let command_split = BlockSplitEncoding::new(command_result.split.clone())?;
@@ -1030,13 +1048,20 @@ impl LiteralContextPlan {
     }
 }
 
-fn prefix_codes(histograms: &[Vec<usize>], alphabet_size: u16) -> Option<Vec<PrefixEncoding>> {
+fn prefix_codes(
+    histograms: &[Vec<usize>],
+    alphabet_size: u16,
+    optimize: bool,
+) -> Option<Vec<PrefixEncoding>> {
     histograms
         .iter()
         .map(|histogram| {
             debug_assert_eq!(histogram.len(), usize::from(alphabet_size));
             let mut histogram = histogram.clone();
             seed_empty_histogram(&mut histogram);
+            if optimize {
+                super::prefix_code::optimize_huffman_counts_for_rle(&mut histogram);
+            }
             PrefixEncoding::from_frequencies(&histogram)
         })
         .collect()

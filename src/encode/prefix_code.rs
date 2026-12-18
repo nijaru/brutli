@@ -63,6 +63,16 @@ pub(super) struct PrefixEncoding {
 }
 
 impl PrefixEncoding {
+    /// Builds the encoding after upstream's RLE-friendly count smoothing.
+    /// The caller keeps the original histogram for data-bit accounting.
+    pub(super) fn from_histogram(frequencies: &[usize]) -> Option<Self> {
+        assert!(frequencies.len() <= MAX_HISTOGRAM_LENGTH);
+        let mut counts = [0_usize; MAX_HISTOGRAM_LENGTH];
+        counts[..frequencies.len()].copy_from_slice(frequencies);
+        optimize_huffman_counts_for_rle(&mut counts[..frequencies.len()]);
+        Self::from_frequencies(&counts[..frequencies.len()])
+    }
+
     pub(super) fn from_frequencies(frequencies: &[usize]) -> Option<Self> {
         let mut simple_symbols = [0_u16; 4];
         let mut symbol_count = 0_usize;
@@ -151,6 +161,115 @@ impl PrefixEncoding {
 /// zero means the symbol is absent from the code.
 pub(super) fn code_lengths(frequencies: &[usize]) -> Vec<u8> {
     huffman_code_lengths(frequencies)
+}
+
+const MAX_HISTOGRAM_LENGTH: usize = 704;
+
+pub(super) fn optimize_huffman_counts_for_rle(counts: &mut [usize]) {
+    const STREAK_LIMIT: usize = 1240;
+    let nonzero_count = counts.iter().filter(|&&count| count != 0).count();
+    if nonzero_count < 16 {
+        return;
+    }
+    let mut length = counts.len();
+    while length != 0 && counts[length - 1] == 0 {
+        length -= 1;
+    }
+    if length == 0 {
+        return;
+    }
+
+    let mut nonzeros = 0_usize;
+    let mut smallest_nonzero = usize::MAX;
+    for &count in &counts[..length] {
+        if count != 0 {
+            nonzeros += 1;
+            smallest_nonzero = smallest_nonzero.min(count);
+        }
+    }
+    if nonzeros < 5 {
+        return;
+    }
+    if smallest_nonzero < 4 {
+        let zeros = length - nonzeros;
+        if zeros < 6 {
+            for index in 1..length.saturating_sub(1) {
+                if counts[index - 1] != 0 && counts[index] == 0 && counts[index + 1] != 0 {
+                    counts[index] = 1;
+                }
+            }
+        }
+    }
+    if nonzeros < 28 {
+        return;
+    }
+
+    debug_assert!(length <= MAX_HISTOGRAM_LENGTH);
+    let mut good_for_rle = [0_u8; MAX_HISTOGRAM_LENGTH];
+    let mut symbol = counts[0];
+    let mut step = 0_usize;
+    for index in 0..=length {
+        if index == length || counts[index] != symbol {
+            if (symbol == 0 && step >= 5) || (symbol != 0 && step >= 7) {
+                for offset in 0..step {
+                    good_for_rle[index - offset - 1] = 1;
+                }
+            }
+            step = 1;
+            if index != length {
+                symbol = counts[index];
+            }
+        } else {
+            step += 1;
+        }
+    }
+
+    let mut stride = 0_usize;
+    let mut limit = 256 * (counts[0] + counts[1] + counts[2]) / 3 + 420;
+    let mut sum = 0_usize;
+    for index in 0..=length {
+        if index == length
+            || good_for_rle[index] != 0
+            || (index != 0 && good_for_rle[index - 1] != 0)
+            || 256_usize
+                .wrapping_mul(counts[index])
+                .wrapping_sub(limit)
+                .wrapping_add(STREAK_LIMIT)
+                >= 2 * STREAK_LIMIT
+        {
+            if stride >= 4 || (stride >= 3 && sum == 0) {
+                let mut count = (sum + stride / 2) / stride;
+                if count == 0 {
+                    count = 1;
+                }
+                if sum == 0 {
+                    count = 0;
+                }
+                for offset in 0..stride {
+                    counts[index - offset - 1] = count;
+                }
+            }
+            stride = 0;
+            sum = 0;
+            if index < length - 2 {
+                limit = 256 * (counts[index] + counts[index + 1] + counts[index + 2]) / 3 + 420;
+            } else if index < length {
+                limit = 256 * counts[index];
+            } else {
+                limit = 0;
+            }
+        }
+        stride += 1;
+        if index != length {
+            sum += counts[index];
+            if stride >= 4 {
+                limit = (256 * sum + stride / 2) / stride;
+            }
+            if stride == 4 {
+                limit += 120;
+            }
+        }
+    }
 }
 
 fn huffman_code_lengths(frequencies: &[usize]) -> Vec<u8> {
@@ -622,33 +741,35 @@ fn write_code_length_code(
 }
 
 fn canonical_codes(lengths: &[u8]) -> Vec<Option<SymbolCode>> {
-    let max_bits = usize::from(*lengths.iter().max().unwrap_or(&0));
-    let mut counts = vec![0_u16; max_bits + 1];
+    debug_assert!(!lengths.is_empty());
+    let max_bits = usize::from(lengths.iter().copied().max().unwrap_or(0));
+    debug_assert!(max_bits <= MAX_CODE_BITS);
+    let mut counts = [0_u16; MAX_CODE_BITS + 1];
     for &length in lengths {
         if length != 0 {
             counts[usize::from(length)] += 1;
         }
     }
 
-    let mut next_code = vec![0_u16; max_bits + 1];
+    let mut next_code = [0_u16; MAX_CODE_BITS + 1];
     let mut code = 0_u16;
     for bits in 1..=max_bits {
         code = (code + counts[bits - 1]) << 1;
         next_code[bits] = code;
     }
 
-    lengths
-        .iter()
-        .map(|&length| {
-            if length == 0 {
-                return None;
-            }
+    let mut codes = Vec::with_capacity(lengths.len());
+    for &length in lengths {
+        if length == 0 {
+            codes.push(None);
+        } else {
             let bits = usize::from(length);
             let code = next_code[bits];
             next_code[bits] += 1;
-            Some(SymbolCode::new(code, length))
-        })
-        .collect()
+            codes.push(Some(SymbolCode::new(code, length)));
+        }
+    }
+    codes
 }
 
 fn write_code_length_value(writer: &mut BitWriter, value: u8) {
