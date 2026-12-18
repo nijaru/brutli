@@ -678,10 +678,13 @@ impl EncodingBundle {
             costs
         };
         let mut costs = prices(&self);
-        if config.quality() == 10 {
+        if config.quality() >= 10 {
             let literals = self.literal_frequencies.iter().sum::<usize>();
             let commands = self.command_frequencies.iter().sum::<usize>();
-            if literals * 100 <= commands * 135 {
+            // Quality 11's contextual reprice already prices moderately
+            // copy-heavy parses well; only smooth the strongly copy-heavy ones.
+            let max_literal_ratio = if config.quality() == 10 { 135 } else { 100 };
+            if literals * 100 <= commands * max_literal_ratio {
                 costs.blend_command_prices();
             }
         }
