@@ -21,6 +21,10 @@ static FONT: LazyLock<Vec<u8>> = LazyLock::new(fixtures::generated::font);
 static STRUCTURED_BINARY: LazyLock<Vec<u8>> = LazyLock::new(fixtures::generated::structured_binary);
 static INCOMPRESSIBLE: LazyLock<Vec<u8>> = LazyLock::new(fixtures::generated::incompressible);
 static SMALL: LazyLock<Vec<u8>> = LazyLock::new(fixtures::generated::small);
+static REAL_FONT: LazyLock<Vec<u8>> = LazyLock::new(|| fixtures::real::font().to_vec());
+static REAL_CSS: LazyLock<Vec<u8>> = LazyLock::new(|| fixtures::real::css().to_vec());
+static REAL_JSON: LazyLock<Vec<u8>> = LazyLock::new(|| fixtures::real::json().to_vec());
+static REAL_HTML: LazyLock<Vec<u8>> = LazyLock::new(|| fixtures::real::html().to_vec());
 
 fn main() {
     print_ratio("alice29", &ALICE);
@@ -40,6 +44,10 @@ fn main() {
     print_ratio("structured-binary", &STRUCTURED_BINARY);
     print_ratio("incompressible", &INCOMPRESSIBLE);
     print_ratio("small", &SMALL);
+    print_ratio("real-font", &REAL_FONT);
+    print_ratio("real-css", &REAL_CSS);
+    print_ratio("real-json", &REAL_JSON);
+    print_ratio("real-html", &REAL_HTML);
     divan::main();
 }
 
@@ -133,3 +141,7 @@ corpus_benches!(font, FONT);
 corpus_benches!(structured_binary, STRUCTURED_BINARY);
 corpus_benches!(incompressible, INCOMPRESSIBLE);
 corpus_benches!(small, SMALL);
+corpus_benches!(real_font, REAL_FONT);
+corpus_benches!(real_css, REAL_CSS);
+corpus_benches!(real_json, REAL_JSON);
+corpus_benches!(real_html, REAL_HTML);
