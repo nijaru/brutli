@@ -16,7 +16,7 @@ use super::optimal;
 use super::prefix_code::PrefixEncoding;
 use super::{
     COMMAND_ALPHABET_SIZE, EncoderConfig, LITERAL_ALPHABET_SIZE, MAX_META_BLOCK_SIZE,
-    nibbles_for_length, utf8_context_id, write_compressed_metablock_header,
+    is_mostly_utf8, literal_context_id, nibbles_for_length, write_compressed_metablock_header,
     write_final_empty_metablock, write_simple_compressed_header, write_uncompressed_metablock,
     write_window_bits,
 };
@@ -49,6 +49,7 @@ struct EncodedMatch {
 struct LiteralContextPlan {
     count: usize,
     map: [u8; 64],
+    mode: LiteralContextMode,
 }
 
 struct GreedySplits {
@@ -63,6 +64,7 @@ struct EncodingBundle {
     config: EncoderConfig,
     // Empty for one tree per block type; otherwise 64 tree IDs per type.
     literal_map: Vec<u8>,
+    literal_mode: LiteralContextMode,
     commands: Vec<EncodedMatch>,
     tail_start: usize,
     tail_command: Option<InsertCommand>,
@@ -92,7 +94,10 @@ fn build_bundle(
     debug_assert!(chunk_start < chunk_end);
     debug_assert!(chunk_start <= tail_start && tail_start <= chunk_end);
 
-    let literal_context = choose_q5_literal_context(&input[chunk_start..]);
+    let mut literal_context = choose_q5_literal_context(&input[chunk_start..]);
+    if config.quality() >= 10 && !is_mostly_utf8(&input[chunk_start..]) {
+        literal_context.mode = LiteralContextMode::Signed;
+    }
     let direct_distance_codes = config.direct_distance_codes();
     let distance_postfix_bits = config.distance_postfix_bits();
     let distance_alphabet = alphabet_size(direct_distance_codes, distance_postfix_bits);
@@ -197,6 +202,7 @@ fn build_bundle(
     Some(EncodingBundle {
         config,
         literal_map: literal_context.expand(splits.literal.histograms.len()),
+        literal_mode: literal_context.mode,
         commands: encoded,
         tail_start,
         tail_command,
@@ -311,7 +317,7 @@ impl EncodingBundle {
             4,
         ); // NDIRECT
         for _ in 0..literal_split.num_types() {
-            writer.write_bits(LiteralContextMode::Utf8 as u64, 2);
+            writer.write_bits(self.literal_mode as u64, 2);
         }
         if self.literal_map.is_empty() {
             write_trivial_context_map(writer, literal_codes.len(), 6)?;
@@ -344,7 +350,10 @@ impl EncodingBundle {
                 input,
                 encoded.insert_start as usize,
                 (encoded.insert_start + encoded.insert_length) as usize,
-                &self.literal_map,
+                LiteralModel {
+                    map: &self.literal_map,
+                    mode: self.literal_mode,
+                },
             );
             if let Some(distance) = encoded.distance {
                 let distance_tree = distance_cursor.before_symbol(writer);
@@ -364,7 +373,10 @@ impl EncodingBundle {
                 input,
                 self.tail_start,
                 input.len(),
-                &self.literal_map,
+                LiteralModel {
+                    map: &self.literal_map,
+                    mode: self.literal_mode,
+                },
             );
         }
 
@@ -406,7 +418,7 @@ impl EncodingBundle {
                 &bundle.distance_frequencies,
             );
             if let Ok(map) = bundle.literal_map.as_slice().try_into() {
-                costs.set_contexts(map, &bundle.splits.literal.histograms);
+                costs.set_contexts(map, &bundle.splits.literal.histograms, bundle.literal_mode);
             }
             costs
         };
@@ -636,12 +648,14 @@ fn choose_q5_literal_context(input: &[u8]) -> LiteralContextPlan {
         return LiteralContextPlan {
             count: 1,
             map: NO_LITERAL_CONTEXT_MAP,
+            mode: LiteralContextMode::Utf8,
         };
     }
     if input.len() >= COMPLEX_CONTEXT_MIN_SIZE && should_use_complex_context(input) {
         return LiteralContextPlan {
             count: 13,
             map: COMPLEX_UTF8_CONTEXT_MAP,
+            mode: LiteralContextMode::Utf8,
         };
     }
 
@@ -672,11 +686,13 @@ fn choose_q5_literal_context(input: &[u8]) -> LiteralContextPlan {
         LiteralContextPlan {
             count: 1,
             map: NO_LITERAL_CONTEXT_MAP,
+            mode: LiteralContextMode::Utf8,
         }
     } else {
         LiteralContextPlan {
             count: 2,
             map: SIMPLE_UTF8_CONTEXT_MAP,
+            mode: LiteralContextMode::Utf8,
         }
     }
 }
@@ -737,7 +753,7 @@ fn collect_literals(
         if context_plan.count == 1 {
             splitter.add_symbol(usize::from(literal));
         } else {
-            let context_id = utf8_context_id(input, position);
+            let context_id = literal_context_id(input, position, context_plan.mode);
             splitter.add_context_symbol(
                 usize::from(literal),
                 usize::from(context_plan.map[context_id]),
@@ -782,6 +798,11 @@ fn write_literal_slice(writer: &mut BitWriter, code: &PrefixEncoding, literals: 
     }
 }
 
+struct LiteralModel<'a> {
+    map: &'a [u8],
+    mode: LiteralContextMode,
+}
+
 fn write_split_literal_range(
     writer: &mut BitWriter,
     cursor: &mut BlockCursor<'_>,
@@ -789,14 +810,16 @@ fn write_split_literal_range(
     input: &[u8],
     start: usize,
     end: usize,
-    map: &[u8],
+    model: LiteralModel<'_>,
 ) {
     for position in start..end {
         let block_type = cursor.before_symbol(writer);
-        let tree = if map.is_empty() {
+        let tree = if model.map.is_empty() {
             block_type
         } else {
-            usize::from(map[block_type * 64 + utf8_context_id(input, position)])
+            usize::from(
+                model.map[block_type * 64 + literal_context_id(input, position, model.mode)],
+            )
         };
         codes[tree].write_symbol(writer, u16::from(input[position]));
     }

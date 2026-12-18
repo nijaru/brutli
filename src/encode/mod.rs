@@ -10,10 +10,65 @@ mod prefix_code;
 mod static_dictionary;
 pub(crate) mod stream;
 
-fn utf8_context_id(input: &[u8], position: usize) -> usize {
+fn literal_context_id(
+    input: &[u8],
+    position: usize,
+    mode: crate::decode::context::LiteralContextMode,
+) -> usize {
     let previous = position.checked_sub(1).map_or(0, |index| input[index]);
     let second_previous = position.checked_sub(2).map_or(0, |index| input[index]);
-    usize::from(crate::decode::context::LiteralContextMode::Utf8.id(previous, second_previous))
+    usize::from(mode.id(previous, second_previous))
+}
+
+fn is_mostly_utf8(input: &[u8]) -> bool {
+    let mut valid = 0_usize;
+    let mut index = 0_usize;
+    while index < input.len() {
+        let rest = &input[index..];
+        let (bytes, valid_utf8) = parse_utf8_length(rest);
+        index += bytes;
+        if valid_utf8 {
+            valid += bytes;
+        }
+    }
+    valid * 4 > input.len() * 3
+}
+
+fn parse_utf8_length(input: &[u8]) -> (usize, bool) {
+    let first = input[0];
+    if first & 0x80 == 0 {
+        return (1, first > 0);
+    }
+    if input.len() > 1 && first & 0xe0 == 0xc0 && input[1] & 0xc0 == 0x80 {
+        let symbol = (u32::from(first & 0x1f) << 6) | u32::from(input[1] & 0x3f);
+        if symbol > 0x7f {
+            return (2, true);
+        }
+    }
+    if input.len() > 2 && first & 0xf0 == 0xe0 && input[1] & 0xc0 == 0x80 && input[2] & 0xc0 == 0x80
+    {
+        let symbol = (u32::from(first & 0x0f) << 12)
+            | (u32::from(input[1] & 0x3f) << 6)
+            | u32::from(input[2] & 0x3f);
+        if symbol > 0x7ff {
+            return (3, true);
+        }
+    }
+    if input.len() > 3
+        && first & 0xf8 == 0xf0
+        && input[1] & 0xc0 == 0x80
+        && input[2] & 0xc0 == 0x80
+        && input[3] & 0xc0 == 0x80
+    {
+        let symbol = (u32::from(first & 0x07) << 18)
+            | (u32::from(input[1] & 0x3f) << 12)
+            | (u32::from(input[2] & 0x3f) << 6)
+            | u32::from(input[3] & 0x3f);
+        if symbol > 0xffff && symbol <= 0x10ffff {
+            return (4, true);
+        }
+    }
+    (1, false)
 }
 
 use bit_writer::BitWriter;

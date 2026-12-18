@@ -20,6 +20,7 @@ const LENGTH_MASK: u32 = (1 << LENGTH_BITS) - 1;
 pub(super) struct Costs {
     literals: Vec<i64>,
     contexts: Option<[u8; 64]>,
+    context_mode: crate::decode::context::LiteralContextMode,
     commands: Vec<i64>,
     distances: Vec<i64>,
 }
@@ -34,14 +35,21 @@ fn prices(histogram: &[usize]) -> Vec<i64> {
 }
 
 impl Costs {
-    pub(super) fn set_contexts(&mut self, map: [u8; 64], histograms: &[Vec<usize>]) {
+    pub(super) fn set_contexts(
+        &mut self,
+        map: [u8; 64],
+        histograms: &[Vec<usize>],
+        mode: crate::decode::context::LiteralContextMode,
+    ) {
         self.contexts = Some(map);
+        self.context_mode = mode;
         self.literals = histograms.iter().flat_map(|h| prices(h)).collect();
     }
 
     pub(super) fn new(literals: &[usize], commands: &[usize], distances: &[usize]) -> Self {
         Self {
             contexts: None,
+            context_mode: crate::decode::context::LiteralContextMode::Utf8,
             literals: prices(literals),
             commands: prices(commands),
             distances: prices(distances),
@@ -104,7 +112,9 @@ impl Search<'_> {
         self.literal_cost.push(0);
         for (i, &byte) in bytes.iter().enumerate() {
             let tree = self.costs.contexts.as_ref().map_or(0, |map| {
-                usize::from(map[super::utf8_context_id(input, base + i)])
+                usize::from(
+                    map[super::literal_context_id(input, base + i, self.costs.context_mode)],
+                )
             });
             cumulative += self.costs.literals[tree * 256 + usize::from(byte)];
             self.literal_cost
