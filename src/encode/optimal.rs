@@ -163,11 +163,13 @@ impl Search<'_> {
         start: usize,
         insert: usize,
         pos: usize,
-        distance: usize,
+        candidate: TreeMatch,
         code: usize,
         min_length: usize,
-        max_length: usize,
     ) {
+        debug_assert_eq!(candidate.length_code, 0);
+        let distance = candidate.distance;
+        let max_length = candidate.length;
         let start_node = self.nodes[start];
         let base_cost = start_node.cost;
         let base_literal = self.literal_cost[pos];
