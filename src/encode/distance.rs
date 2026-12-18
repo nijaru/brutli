@@ -30,6 +30,7 @@ impl RecentDistances {
         self.values
     }
 
+    #[inline(always)]
     pub(super) fn compute_code(&self, distance: usize, max_distance: usize) -> usize {
         if distance <= max_distance {
             if distance == self.values[0] {
@@ -38,10 +39,13 @@ impl RecentDistances {
             if distance == self.values[1] {
                 return 1;
             }
-            if let Some(offset) = short_offset(distance, self.values[0]) {
+            let distance_plus_3 = distance.wrapping_add(3);
+            let offset = distance_plus_3.wrapping_sub(self.values[0]);
+            if offset < 7 {
                 return usize::from(LAST_DISTANCE_CODES[offset]);
             }
-            if let Some(offset) = short_offset(distance, self.values[1]) {
+            let offset = distance_plus_3.wrapping_sub(self.values[1]);
+            if offset < 7 {
                 return usize::from(SECOND_LAST_DISTANCE_CODES[offset]);
             }
             if distance == self.values[2] {
@@ -100,13 +104,6 @@ impl RecentDistances {
             .checked_add_signed(delta)
             .filter(|&distance| distance != 0)
     }
-}
-
-fn short_offset(distance: usize, cached: usize) -> Option<usize> {
-    distance
-        .checked_add(3)
-        .and_then(|value| value.checked_sub(cached))
-        .filter(|&offset| offset < 7)
 }
 
 impl DistanceCode {
