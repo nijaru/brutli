@@ -641,6 +641,29 @@ const SPACE_PREFIX_UPPERCASE_ALL_RULES: &[SuffixRule] = &[
     SuffixRule { suffix: b"='", transform_id: 119, extra: 2 },
 ];
 
+/// Tests whether `suffix` follows `data[start..]`, rejecting most rules on
+/// the first two bytes without calling a slice comparison routine.
+#[inline(always)]
+fn suffix_matches(data: &[u8], start: usize, suffix: &[u8]) -> bool {
+    let Some(tail) = data.get(start..) else {
+        return false;
+    };
+    let length = suffix.len();
+    if tail.len() < length {
+        return false;
+    }
+    if length == 1 {
+        return tail[0] == suffix[0];
+    }
+    if tail[0] != suffix[0] || tail[1] != suffix[1] {
+        return false;
+    }
+    if length == 2 {
+        return true;
+    }
+    tail[2..length] == suffix[2..]
+}
+
 /// The per-length best-match table: the minimum packed
 /// `(code << 5) | len_code` per match length, mirroring upstream `AddMatch`.
 struct MatchTable {
@@ -746,6 +769,9 @@ impl DictionarySearch {
         max_distance: usize,
         emit: impl FnMut(DictionaryMatch),
     ) {
+        if min_length > MAX_MATCH_LENGTH {
+            return;
+        }
         let tail = &input[position..];
         if tail.len() < MIN_WORD_LENGTH {
             return;
@@ -801,7 +827,7 @@ impl DictionarySearch {
                 // Suffix transforms, under upstream's blanket margin.
                 if matchlen >= length && length + 6 < data.len() {
                     for rule in IDENTITY_SUFFIX_RULES {
-                        if data[length..].starts_with(rule.suffix) {
+                        if suffix_matches(data, length, rule.suffix) {
                             matches.add(
                                 length + rule.extra,
                                 index + rule.transform_id * count,
@@ -825,7 +851,7 @@ impl DictionarySearch {
                         } else {
                             UPPERCASE_FIRST_SUFFIX_RULES
                         } {
-                            if data[length..].starts_with(rule.suffix) {
+                            if suffix_matches(data, length, rule.suffix) {
                                 matches.add(
                                     length + rule.extra,
                                     index + rule.transform_id * count,
@@ -862,7 +888,7 @@ impl DictionarySearch {
                         } else {
                             DOT_PREFIX_SUFFIX_RULES
                         } {
-                            if data[length + 1..].starts_with(rule.suffix) {
+                            if suffix_matches(data, length + 1, rule.suffix) {
                                 matches.add(
                                     length + 1 + rule.extra,
                                     index + rule.transform_id * count,
@@ -890,7 +916,7 @@ impl DictionarySearch {
                         } else {
                             SPACE_PREFIX_UPPERCASE_FIRST_RULES
                         } {
-                            if data[length + 1..].starts_with(rule.suffix) {
+                            if suffix_matches(data, length + 1, rule.suffix) {
                                 matches.add(
                                     length + 1 + rule.extra,
                                     index + rule.transform_id * count,
