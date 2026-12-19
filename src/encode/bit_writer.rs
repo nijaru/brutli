@@ -111,52 +111,25 @@ impl BitWriter {
     }
 
     #[inline]
-    pub(super) fn write_literal_codes(&mut self, literals: &[u8], codes: &[SymbolCode]) {
-        debug_assert_eq!(codes.len(), 256);
+    pub(super) fn write_literal_codes(&mut self, literals: &[u8], codes: &[SymbolCode; 256]) {
         let mut pending = self.pending;
         let mut used = self.used;
         self.bytes.reserve(literals.len() * 2 + 8);
-        let start = self.bytes.len();
-        let output = self.bytes.as_mut_ptr();
-        let mut written = 0_usize;
         for &literal in literals {
-            // SAFETY: literal is a byte and codes has 256 entries.
-            let code = unsafe { *codes.get_unchecked(usize::from(literal)) };
+            let code = codes[usize::from(literal)];
             debug_assert!(code.bits <= 15);
+            let value = u64::from(code.reversed);
+            pending |= value << used;
             let total = used + code.bits;
-            if total <= 64 {
-                pending |= u64::from(code.reversed) << used;
-                used = total;
-                if used == 64 {
-                    // SAFETY: reserve covers all flushed words.
-                    unsafe {
-                        output
-                            .add(start + written)
-                            .cast::<u64>()
-                            .write_unaligned(pending.to_le());
-                    }
-                    written += 8;
-                    pending = 0;
-                    used = 0;
-                }
-            } else {
-                let take = 64 - used;
-                pending |= u64::from(code.reversed) << used;
-                // SAFETY: reserve covers all flushed words.
-                unsafe {
-                    output
-                        .add(start + written)
-                        .cast::<u64>()
-                        .write_unaligned(pending.to_le());
-                }
-                written += 8;
-                pending = u64::from(code.reversed) >> take;
+            if total >= 64 {
+                self.bytes.extend_from_slice(&pending.to_le_bytes());
+                // Crossing a word with a <= 15-bit code implies used >= 49.
+                // On an exact fit the shift consumes the entire code.
+                pending = value >> (64 - used);
                 used = total - 64;
+            } else {
+                used = total;
             }
-        }
-        // SAFETY: all bytes below `written` were initialized above.
-        unsafe {
-            self.bytes.set_len(start + written);
         }
         self.pending = pending;
         self.used = used;
@@ -256,6 +229,31 @@ const fn low_mask(bits: u8) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::BitWriter;
+
+    #[test]
+    fn literal_runs_match_individual_writes_at_every_word_offset() {
+        let codes = std::array::from_fn(|symbol| {
+            let bits = (symbol % 16) as u8;
+            super::SymbolCode {
+                reversed: (symbol as u16).wrapping_mul(40503) & ((1 << bits) - 1),
+                bits,
+            }
+        });
+        let literals = std::array::from_fn::<_, 256, _>(|i| i as u8);
+        for offset in 0..64 {
+            let mut bulk = BitWriter::default();
+            let mut scalar = BitWriter::default();
+            for writer in [&mut bulk, &mut scalar] {
+                writer.write_bits((1_u64 << offset) - 1, offset);
+            }
+            bulk.write_literal_codes(&literals, &codes);
+            for code in &codes {
+                scalar.write_bits(u64::from(code.reversed), code.bits);
+            }
+            assert_eq!(bulk.bit_len(), scalar.bit_len());
+            assert_eq!(bulk.finish(), scalar.finish(), "offset={offset}");
+        }
+    }
 
     #[test]
     fn packs_integer_bits_lsb_first() {

@@ -160,9 +160,7 @@ impl PrefixEncoding {
 
     #[inline(always)]
     pub(super) fn write_symbol(&self, writer: &mut BitWriter, symbol: u16) {
-        debug_assert!(usize::from(symbol) < self.codes.len());
-        // SAFETY: callers only encode symbols present in this alphabet.
-        let code = unsafe { *self.codes.get_unchecked(usize::from(symbol)) };
+        let code = self.codes[usize::from(symbol)];
         writer.write_code(code.reversed, code.bits);
     }
 
@@ -175,9 +173,7 @@ impl PrefixEncoding {
         extra: u64,
         extra_bits: u8,
     ) {
-        debug_assert!(usize::from(symbol) < self.codes.len());
-        // SAFETY: callers only encode symbols present in this alphabet.
-        let code = unsafe { *self.codes.get_unchecked(usize::from(symbol)) };
+        let code = self.codes[usize::from(symbol)];
         writer.write_code_extra(code.reversed, code.bits, extra, extra_bits);
     }
 
@@ -185,8 +181,12 @@ impl PrefixEncoding {
     /// alphabet bounds checks.
     #[inline]
     pub(super) fn write_literals(&self, writer: &mut BitWriter, literals: &[u8]) {
-        debug_assert_eq!(self.codes.len(), 256);
-        writer.write_literal_codes(literals, &self.codes);
+        let codes: &[SymbolCode; 256] = self
+            .codes
+            .as_slice()
+            .try_into()
+            .expect("literal alphabet has 256 symbols");
+        writer.write_literal_codes(literals, codes);
     }
 
     #[inline(always)]
