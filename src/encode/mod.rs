@@ -176,7 +176,7 @@ pub(super) fn compress_with_options(
     options: EncoderOptions,
 ) -> Result<Vec<u8>, EncodeError> {
     let config = EncoderConfig::new(options.window_bits, options.quality, options.mode)?;
-    Ok(compress_with_config(input, config))
+    Ok(compress_with_config(input, config, None))
 }
 
 pub(crate) fn encoder_config(options: EncoderOptions) -> Result<EncoderConfig, EncodeError> {
@@ -222,7 +222,11 @@ fn match_length(input: &[u8], a: usize, b: usize, limit: usize) -> usize {
     offset
 }
 
-pub(super) fn compress_with_config(input: &[u8], config: EncoderConfig) -> Vec<u8> {
+fn compress_with_config(
+    input: &[u8],
+    config: EncoderConfig,
+    finder: Option<&mut match_finder::MatchFinder>,
+) -> Vec<u8> {
     if input.is_empty() {
         return compress_stored(input, config);
     }
@@ -238,7 +242,7 @@ pub(super) fn compress_with_config(input: &[u8], config: EncoderConfig) -> Vec<u
         return choose_against_stored(input, candidate, config);
     }
 
-    if let Some(candidate) = greedy::try_compress(input, config) {
+    if let Some(candidate) = greedy::try_compress(input, config, finder) {
         if candidate.len() <= input.len() {
             return candidate;
         }

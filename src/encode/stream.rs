@@ -9,15 +9,28 @@ use super::{
 };
 use crate::{Progress, Status};
 
+#[derive(Debug)]
+enum Matcher {
+    Fragment(RecentDistances),
+    Greedy(MatchFinder),
+}
+
+impl Matcher {
+    fn finder(&mut self) -> Option<&mut MatchFinder> {
+        match self {
+            Self::Fragment(_) => None,
+            Self::Greedy(finder) => Some(finder),
+        }
+    }
+}
+
 /// Incremental encoder. Match history spans metablocks at qualities 2–11.
 /// Qualities 0 and 1 reset the hash table for each fragment but still carry
 /// the decoder's recent distances across fragment boundaries.
 #[derive(Debug)]
 pub(crate) struct StreamEncoder {
     config: EncoderConfig,
-    finder: MatchFinder,
-    /// Recent-distance ring for the fragment paths (qualities 0 and 1).
-    fragment_ring: RecentDistances,
+    matcher: Matcher,
     writer: BitWriter,
     window: Vec<u8>,
     /// Window-relative frontier of emitted input; equals the parse frontier.
@@ -30,23 +43,32 @@ pub(crate) struct StreamEncoder {
 
 impl StreamEncoder {
     pub(crate) fn new(config: EncoderConfig) -> Self {
-        let finder = MatchFinder::new(
-            config.quality(),
-            config.max_backward_distance(),
-            config.max_distance(),
-            config.search_depth(),
-            config.max_lazy_delays(),
-        );
+        let matcher = if config.quality() <= 1 {
+            Matcher::Fragment(RecentDistances::default())
+        } else {
+            Matcher::Greedy(MatchFinder::new(config))
+        };
         Self {
             config,
-            finder,
-            fragment_ring: RecentDistances::default(),
+            matcher,
             writer: BitWriter::default(),
             window: Vec::new(),
             flushed: 0,
             started: false,
             finished: false,
         }
+    }
+
+    pub(crate) fn reset(&mut self) {
+        match &mut self.matcher {
+            Matcher::Fragment(ring) => *ring = RecentDistances::default(),
+            Matcher::Greedy(finder) => finder.reset(),
+        }
+        self.writer.reset();
+        self.window.clear();
+        self.flushed = 0;
+        self.started = false;
+        self.finished = false;
     }
 
     fn chunk_cap(&self) -> usize {
@@ -118,8 +140,8 @@ impl StreamEncoder {
                 // No chunk filled, so the whole input is buffered below one
                 // chunk: delegate to the one-shot ladder so small streams keep
                 // their exact one-shot form.
-                let stream = compress_with_config(&self.window, self.config);
-                self.writer.write_bytes(&stream);
+                let stream = compress_with_config(&self.window, self.config, self.matcher.finder());
+                self.writer = BitWriter::from_bytes(stream);
                 self.window.clear();
                 self.flushed = 0;
             } else if self.config.quality() <= 1 {
@@ -160,45 +182,37 @@ impl StreamEncoder {
         }
 
         let chunk_start = self.flushed;
-        let chunk_end = if self.config.quality() <= 1 {
-            let chunk_end = (chunk_start + self.chunk_cap()).min(self.window.len());
-            fragment::compress_fragment_range(
-                &self.window[chunk_start..chunk_end],
-                &mut self.writer,
-                self.config,
-                &mut self.fragment_ring,
-            );
-            chunk_end
-        } else {
-            emit_chunk(
-                &self.window,
-                chunk_start,
-                &mut self.finder,
-                &mut self.writer,
-                self.config,
-                is_last,
-            )
-        };
-        self.flushed = chunk_end;
-        self.compact();
-    }
-
-    /// Retain only addressable history. Fragment searches never look back
-    /// across the flush frontier.
-    fn compact(&mut self) {
-        if self.config.quality() <= 1 {
-            if self.flushed > 0 {
-                self.window.drain(..self.flushed);
-                self.flushed = 0;
+        let chunk_cap = self.chunk_cap();
+        match &mut self.matcher {
+            Matcher::Greedy(finder) => {
+                let end = emit_chunk(
+                    &self.window,
+                    chunk_start,
+                    finder,
+                    &mut self.writer,
+                    self.config,
+                    is_last,
+                );
+                // Only positions within the backward window can be referenced again.
+                let dropped = end.saturating_sub(self.config.max_backward_distance());
+                if dropped != 0 {
+                    self.window.drain(..dropped);
+                    finder.compact(dropped);
+                }
+                self.flushed = end - dropped;
             }
-            return;
-        }
-        let max_backward = self.config.max_backward_distance();
-        if self.flushed > max_backward {
-            let dropped = self.flushed - max_backward;
-            self.window.drain(..dropped);
-            self.flushed -= dropped;
-            self.finder.compact(dropped);
+            Matcher::Fragment(ring) => {
+                // Fragments carry recent distances but never search older input.
+                debug_assert_eq!(chunk_start, 0);
+                let end = chunk_cap.min(self.window.len());
+                fragment::compress_fragment_range(
+                    &self.window[..end],
+                    &mut self.writer,
+                    self.config,
+                    ring,
+                );
+                self.window.drain(..end);
+            }
         }
     }
 
@@ -290,25 +304,27 @@ mod tests {
     }
 
     #[test]
-    fn compaction_crossing_stream_round_trips() {
-        // Twice the window cap (WBITS 16 -> 65520 bytes) with matches that
-        // reference data beyond the compaction frontier: the pattern repeats
-        // at a stride longer than the window so distance codes stay valid.
-        let mut source = Vec::new();
-        let pattern: Vec<u8> = (0..200u32).map(|index| (index % 251) as u8).collect();
-        while source.len() < (1 << 17) {
-            source.extend_from_slice(&pattern);
-        }
-        source.truncate(1 << 17);
+    fn reset_after_compaction_discards_history_and_partial_bits() {
+        let config = EncoderConfig::new(10, 5, crate::EncoderMode::Generic).unwrap();
+        let source = b"alpha beta gamma delta epsilon zeta eta theta. ".repeat(100);
+        let mut encoder = StreamEncoder::new(config);
+        assert_eq!(encoder.process(&source, &mut []).consumed, source.len());
+        // Force a non-final chunk without allocating a full 16 MiB metablock.
+        encoder.emit(false);
+        assert_eq!(encoder.flushed, config.max_backward_distance());
+        assert_eq!(encoder.window.len(), encoder.flushed);
+        assert!(encoder.writer.queued_bytes() > 0);
 
-        let streamed = encode_incrementally(&source, 4096, default_config());
-        assert_eq!(decompress(&streamed, source.len()).unwrap(), source);
+        encoder.reset();
+        let next = &source[13..700];
+        assert_eq!(encoder.process(next, &mut []).consumed, next.len());
+        let mut output = Vec::new();
+        drive_to_completion(&mut encoder, &mut output);
+        assert_eq!(output, encode_incrementally(next, 13, config));
     }
 
     #[test]
-    fn small_window_compaction_round_trips() {
-        // WBITS 10 gives a 1008-byte window: several compactions occur even
-        // for a moderate stream.
+    fn small_window_round_trips() {
         let config = EncoderConfig::new(10, 5, crate::EncoderMode::Generic).unwrap();
         let source = b"alpha beta gamma delta epsilon zeta eta theta. ".repeat(200);
 

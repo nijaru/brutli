@@ -120,6 +120,44 @@ fn bench_google_brotli(bencher: divan::Bencher<'_, '_>, case: &'static Case, qua
         .bench(|| google_brotli_compress(divan::black_box(case.source.as_slice()), quality));
 }
 
+// Hold the source and output constant so the only variable is encoder reuse.
+#[divan::bench(args = [false, true])]
+fn q9_reset(bencher: divan::Bencher<'_, '_>, reuse: bool) {
+    let source = STRUCTURED_BINARY.source.as_slice();
+    let options = brutli::EncoderOptions {
+        quality: 9,
+        ..Default::default()
+    };
+    let mut output = vec![0; source.len() + 16];
+    let encode = |encoder: &mut brutli::Encoder, output: &mut [u8]| {
+        let step = encoder.process(source, output);
+        assert_eq!(step.consumed, source.len());
+        let end = encoder.finish(&mut output[step.produced..]);
+        assert_eq!(end.status, brutli::Status::Done);
+        step.produced + end.produced
+    };
+    let mut encoder = brutli::Encoder::with_options(options).unwrap();
+    let length = encode(&mut encoder, &mut output);
+    assert_eq!(
+        &output[..length],
+        brutli::compress_with_options(source, options).unwrap()
+    );
+    let mut saved = reuse.then_some(encoder);
+    bencher
+        .counter(BytesCount::new(source.len()))
+        .bench_local(|| {
+            if let Some(encoder) = &mut saved {
+                encoder.reset();
+                encode(encoder, &mut output)
+            } else {
+                encode(
+                    &mut brutli::Encoder::with_options(options).unwrap(),
+                    &mut output,
+                )
+            }
+        });
+}
+
 macro_rules! encode_benches {
     ($name:ident, $case:ident) => {
         mod $name {

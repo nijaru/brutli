@@ -368,6 +368,49 @@ fn process_after_finish_drains_before_reporting_done() {
 }
 
 #[test]
+fn reset_starts_independent_streams_and_discards_pending_output() {
+    use brutli::{Encoder, Status};
+
+    let first = b"the quick brown fox jumps over the lazy dog. ".repeat(100);
+    let second = b"the quick blue fish swims past another fish. ".repeat(16);
+    for quality in 0..=11 {
+        let options = EncoderOptions {
+            quality,
+            window_bits: 10,
+            ..Default::default()
+        };
+        let mut encoder = Encoder::with_options(options).unwrap();
+        // Abandon a partially supplied stream, including queued fragments at q0/1.
+        let _ = encoder.process(&first, &mut []);
+        encoder.reset();
+        assert_eq!(encoder.process(&second, &mut []).consumed, second.len());
+        assert_eq!(encoder.finish(&mut [0]).status, Status::NeedOutput);
+
+        for input in [second.as_slice(), &[], &first[..800], &second] {
+            encoder.reset();
+            let progress = encoder.process(input, &mut []);
+            assert_eq!(progress.consumed, input.len());
+            let mut encoded = Vec::new();
+            loop {
+                let mut buf = [0; 7];
+                let step = encoder.finish(&mut buf);
+                encoded.extend_from_slice(&buf[..step.produced]);
+                if step.status == Status::Done {
+                    break;
+                }
+                assert_eq!(step.status, Status::NeedOutput);
+                assert_eq!(step.produced, buf.len());
+            }
+            assert_eq!(
+                encoded,
+                compress_with_options(input, options).unwrap(),
+                "quality {quality}"
+            );
+        }
+    }
+}
+
+#[test]
 fn incremental_encoder_rejects_input_after_done() {
     let mut encoder = brutli::Encoder::new();
     let mut buffer = [0_u8; 32];

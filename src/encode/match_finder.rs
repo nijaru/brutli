@@ -1,5 +1,6 @@
 use std::mem::MaybeUninit;
 
+use super::EncoderConfig;
 use super::distance::RecentDistances;
 use super::match_length;
 use super::static_dictionary::DictionarySearch;
@@ -51,26 +52,31 @@ pub(super) struct MatchFinder {
 }
 
 impl MatchFinder {
-    pub(super) fn new(
-        quality: u8,
-        max_backward_distance: usize,
-        max_distance: usize,
-        search_depth: usize,
-        max_lazy_delays: usize,
-    ) -> Self {
+    pub(super) fn new(config: EncoderConfig) -> Self {
+        let quality = config.quality();
         Self {
             quality,
             hasher: QualityFiveHasher::new(quality),
             recent_distances: RecentDistances::default(),
             limits: SearchLimits {
-                max_backward: max_backward_distance,
-                max_distance,
-                search_depth,
+                max_backward: config.max_backward_distance(),
+                max_distance: config.max_distance(),
+                search_depth: config.search_depth(),
             },
-            max_lazy_delays,
+            max_lazy_delays: config.max_lazy_delays(),
             position: 0,
             apply_random_heuristics: RANDOM_HEURISTICS_WINDOW,
         }
+    }
+
+    pub(super) fn reset(&mut self) {
+        // Counts are the sole authority for which ring slots may be read.
+        // Leave the large position table allocated but make all slots stale.
+        self.hasher.counts.fill(0);
+        self.hasher.dictionary = DictionarySearch::default();
+        self.recent_distances = RecentDistances::default();
+        self.position = 0;
+        self.apply_random_heuristics = RANDOM_HEURISTICS_WINDOW;
     }
 
     pub(super) fn snapshot_distances(&self) -> [usize; 4] {
@@ -413,20 +419,20 @@ impl QualityFiveHasher {
         // Each count increment follows a write to the corresponding ring slot,
         // so every reachable slot has been initialized. If the u16 count wraps,
         // all ring slots have necessarily been written many times already.
-        // `offset` derives from a 15-bit hash and a block-mask slot index, so
+        // `offset` derives from the configured hash width and block mask, so
         // it is always within the bucket allocation.
         unsafe { *self.buckets.get_unchecked(offset).assume_init_ref() as usize }
     }
 
     #[inline(always)]
     fn count_at(&self, key: usize) -> u16 {
-        // SAFETY: `key` is a 15-bit hash-bucket index.
+        // SAFETY: the hash and counts table use the same 15- or 17-bit width.
         unsafe { *self.counts.get_unchecked(key) }
     }
 
     #[inline(always)]
     fn increment_count(&mut self, key: usize, count: u16) {
-        // SAFETY: `key` is a 15-bit hash-bucket index.
+        // SAFETY: the hash and counts table use the same 15- or 17-bit width.
         unsafe {
             *self.counts.get_unchecked_mut(key) = count.wrapping_add(1);
         }
@@ -612,29 +618,6 @@ impl QualityFiveHasher {
     }
 }
 
-pub(super) fn create_backward_references(
-    input: &[u8],
-    quality: u8,
-    max_backward_distance: usize,
-    max_distance: usize,
-    search_depth: usize,
-    max_lazy_delays: usize,
-) -> Parse {
-    assert!(
-        u32::try_from(input.len()).is_ok(),
-        "match input exceeds u32 position range"
-    );
-
-    let mut finder = MatchFinder::new(
-        quality,
-        max_backward_distance,
-        max_distance,
-        search_depth,
-        max_lazy_delays,
-    );
-    finder.parse_chunk(input, 0)
-}
-
 #[inline(always)]
 fn read_u32(input: &[u8], position: usize) -> u32 {
     debug_assert!(
@@ -692,19 +675,14 @@ fn log2_floor_nonzero(value: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::{
-        QualityFiveHasher, backward_reference_score, create_backward_references, match_length,
+        MatchFinder, QualityFiveHasher, backward_reference_score, match_length,
         score_using_last_distance,
     };
     use crate::encode::{DEFAULT_WINDOW_BITS, EncoderConfig};
 
-    fn default_limits() -> (usize, usize, usize, usize) {
-        let config =
-            EncoderConfig::new(DEFAULT_WINDOW_BITS, 5, crate::EncoderMode::Generic).unwrap();
-        (
-            config.max_backward_distance(),
-            config.max_distance(),
-            config.search_depth(),
-            config.max_lazy_delays(),
+    fn default_finder() -> MatchFinder {
+        MatchFinder::new(
+            EncoderConfig::new(DEFAULT_WINDOW_BITS, 5, crate::EncoderMode::Generic).unwrap(),
         )
     }
 
@@ -739,15 +717,7 @@ mod tests {
 
     #[test]
     fn initial_last_distance_is_encoded_implicitly() {
-        let (max_backward, max_distance, search_depth, max_lazy_delays) = default_limits();
-        let parse = create_backward_references(
-            b"abcdabcdabcd",
-            5,
-            max_backward,
-            max_distance,
-            search_depth,
-            max_lazy_delays,
-        );
+        let parse = default_finder().parse_chunk(b"abcdabcdabcd", 0);
         let first = parse.commands[0];
         assert_eq!(first.insert_length, 4);
         assert_eq!(first.distance_code, 0);
@@ -757,15 +727,7 @@ mod tests {
 
     #[test]
     fn dictionary_match_keeps_reference_length_code() {
-        let (max_backward, max_distance, search_depth, max_lazy_delays) = default_limits();
-        let parse = create_backward_references(
-            b"time and more",
-            5,
-            max_backward,
-            max_distance,
-            search_depth,
-            max_lazy_delays,
-        );
+        let parse = default_finder().parse_chunk(b"time and more", 0);
         let first = parse.commands[0];
         assert_eq!(first.insert_length, 0);
         assert_eq!(first.copy_length_code, 4);
@@ -774,15 +736,7 @@ mod tests {
 
     #[test]
     fn incompressible_input_remains_literal_tail() {
-        let (max_backward, max_distance, search_depth, max_lazy_delays) = default_limits();
-        let parse = create_backward_references(
-            b"abcdefghijklmno",
-            5,
-            max_backward,
-            max_distance,
-            search_depth,
-            max_lazy_delays,
-        );
+        let parse = default_finder().parse_chunk(b"abcdefghijklmno", 0);
         assert!(parse.commands.is_empty());
         assert_eq!(parse.tail_start, 0);
     }

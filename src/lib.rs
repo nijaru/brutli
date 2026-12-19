@@ -309,6 +309,16 @@ impl Encoder {
         })
     }
 
+    /// Starts an independent stream with the same options, reusing allocations.
+    ///
+    /// This discards any unfinished input and queued output. To keep the
+    /// previous stream, drain [`Self::finish`] until [`Status::Done`] first.
+    /// Drop the encoder to release retained buffers, including the 32 MiB
+    /// match table at quality 9. Reset does not securely erase memory.
+    pub fn reset(&mut self) {
+        self.core.reset();
+    }
+
     /// Consumes uncompressed input and writes compressed bytes into `output`.
     ///
     /// Advance input by [`Progress::consumed`] and use only the first

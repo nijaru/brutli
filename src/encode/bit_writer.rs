@@ -16,6 +16,20 @@ pub(super) struct Checkpoint {
 }
 
 impl BitWriter {
+    pub(super) fn from_bytes(bytes: Vec<u8>) -> Self {
+        Self {
+            bytes,
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn reset(&mut self) {
+        self.bytes.clear();
+        self.drained = 0;
+        self.pending = 0;
+        self.used = 0;
+    }
+
     pub(super) fn checkpoint(&self) -> Checkpoint {
         Checkpoint {
             bytes: self.bytes.len() - self.drained,

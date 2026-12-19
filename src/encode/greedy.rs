@@ -13,7 +13,7 @@ use crate::decode::context::LiteralContextMode;
 use super::bit_writer::BitWriter;
 use super::command::{ExplicitCommand, InsertCommand};
 use super::distance::{DistanceCode, RecentDistances, alphabet_size};
-use super::match_finder::{MatchCommand, MatchFinder, create_backward_references};
+use super::match_finder::{MatchCommand, MatchFinder};
 use super::optimal;
 use super::prefix_code::PrefixEncoding;
 use super::{
@@ -902,19 +902,19 @@ impl EncodingBundle {
     }
 }
 
-pub(super) fn try_compress(input: &[u8], config: EncoderConfig) -> Option<Vec<u8>> {
+pub(super) fn try_compress(
+    input: &[u8],
+    config: EncoderConfig,
+    finder: Option<&mut MatchFinder>,
+) -> Option<Vec<u8>> {
     if input.is_empty() || input.len() > MAX_META_BLOCK_SIZE {
         return None;
     }
 
-    let parse = create_backward_references(
-        input,
-        config.quality(),
-        config.max_backward_distance(),
-        config.max_distance(),
-        config.search_depth(),
-        config.max_lazy_delays(),
-    );
+    let parse = match finder {
+        Some(finder) => finder.parse_chunk(input, 0),
+        None => MatchFinder::new(config).parse_chunk(input, 0),
+    };
     if parse.commands.is_empty() {
         return None;
     }
@@ -1010,13 +1010,7 @@ pub(super) fn emit_chunk(
 pub(super) fn compress_stream(input: &[u8], config: EncoderConfig) -> Vec<u8> {
     debug_assert!(input.len() > MAX_META_BLOCK_SIZE);
 
-    let mut finder = MatchFinder::new(
-        config.quality(),
-        config.max_backward_distance(),
-        config.max_distance(),
-        config.search_depth(),
-        config.max_lazy_delays(),
-    );
+    let mut finder = MatchFinder::new(config);
     let mut writer = BitWriter::default();
     write_window_bits(&mut writer, config.window_bits());
     let mut chunk_start = 0_usize;
@@ -1295,10 +1289,14 @@ mod tests {
     use super::super::{DEFAULT_WINDOW_BITS, EncoderConfig, MAX_META_BLOCK_SIZE, compress_stored};
     use super::{
         COMPLEX_UTF8_CONTEXT_MAP, SIMPLE_UTF8_CONTEXT_MAP, WIDE_FIRST_Q11_MIN_SIZE,
-        choose_q5_literal_context, compress_stream, stored_chunk_bits, try_compress,
-        uses_wide_q11_passes, window_header_bits,
+        choose_q5_literal_context, compress_stream, stored_chunk_bits, uses_wide_q11_passes,
+        window_header_bits,
     };
     use crate::decompress;
+
+    fn try_compress(input: &[u8], config: EncoderConfig) -> Option<Vec<u8>> {
+        super::try_compress(input, config, None)
+    }
 
     fn default_config() -> EncoderConfig {
         EncoderConfig::new(DEFAULT_WINDOW_BITS, 5, crate::EncoderMode::Generic).unwrap()
@@ -1400,19 +1398,12 @@ mod tests {
 
     #[test]
     fn high_quality_distance_context_models_round_trip() {
-        use super::super::match_finder::create_backward_references;
+        use super::MatchFinder;
         use super::build_bundle;
         let source = include_bytes!("../../benches/fixtures/real/ShareTechMono-Regular.ttf");
         let config =
             EncoderConfig::new(DEFAULT_WINDOW_BITS, 10, crate::EncoderMode::Generic).unwrap();
-        let parse = create_backward_references(
-            source,
-            config.quality(),
-            config.max_backward_distance(),
-            config.max_distance(),
-            config.search_depth(),
-            config.max_lazy_delays(),
-        );
+        let parse = MatchFinder::new(config).parse_chunk(source, 0);
         let mut bundle = build_bundle(source, 0, config, parse.commands, parse.tail_start).unwrap();
         let (literal_map, distance_map, splits) = bundle.high_quality_split(source);
         assert!(!distance_map.is_empty());
@@ -1452,13 +1443,7 @@ mod tests {
             );
         }
         let config = EncoderConfig::new(10, 11, crate::EncoderMode::Font).unwrap();
-        let mut finder = MatchFinder::new(
-            config.quality(),
-            config.max_backward_distance(),
-            config.max_distance(),
-            config.search_depth(),
-            config.max_lazy_delays(),
-        );
+        let mut finder = MatchFinder::new(config);
         let mut writer = BitWriter::default();
         write_window_bits(&mut writer, config.window_bits());
         let mut start = 0;

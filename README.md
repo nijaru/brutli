@@ -118,6 +118,11 @@ Once the encoder has consumed all input, call `finish` until `Done`. The
 first call closes input even if output is still queued. See the
 [streaming encoder example](src/lib.rs) for a complete loop.
 
+For repeated messages with the same options, call `Encoder::reset` after
+`Done` to reuse the input buffer and match table. Resetting earlier discards
+the unfinished stream, including queued output. Drop the encoder to release
+its allocations. At quality 9 the match table alone occupies 32 MiB.
+
 Decoding can reach `Done` before EOF. Otherwise call `finish` at EOF so the
 decoder can report truncation. Decode errors are terminal. Discard output
 from a failed call; `Decoder::total_output` counts only successful calls.
@@ -152,7 +157,7 @@ harness on both revisions and compare matching cases.
 
 | Benchmark | What it measures |
 | --- | --- |
-| `encode` | Compressed size and throughput at qualities 1 and 5 |
+| `encode` | Size and throughput at qualities 1 and 5; fresh vs. reset encoders at quality 9 |
 | `corpus` | File compression at qualities 5, 10 and 11; Google C is optional |
 | `decode` | Direct buffers, 8 KiB output chunks and I/O adapters |
 
