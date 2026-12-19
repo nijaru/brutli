@@ -23,6 +23,36 @@ fn read_adapter_decodes_stream() {
 }
 
 #[test]
+fn read_adapter_drains_the_last_copy_without_waiting_for_source_eof() {
+    struct OpenConnection;
+    impl Read for OpenConnection {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            Err(io::ErrorKind::WouldBlock.into())
+        }
+    }
+
+    let connection = Cursor::new(COMPRESSED).chain(OpenConnection);
+    let mut reader = DecoderReader::new(BufReader::new(connection));
+    let mut byte = [0];
+    for expected_byte in expected() {
+        assert_eq!(reader.read(&mut byte).unwrap(), 1);
+        assert_eq!(byte[0], expected_byte);
+    }
+    assert_eq!(reader.read(&mut byte).unwrap(), 0);
+
+    // Hand off an already suspended decoder with no compressed bytes left.
+    let mut decoder = Decoder::new();
+    let mut prefix = [0; 32];
+    let progress = decoder.process(COMPRESSED, &mut prefix).unwrap();
+    assert_eq!(progress.consumed, COMPRESSED.len());
+    assert_eq!(progress.status, brutli::DecodeStatus::NeedOutput);
+    let mut reader = DecoderReader::with_decoder(BufReader::new(OpenConnection), decoder);
+    let mut decoded = prefix[..progress.produced].to_vec();
+    reader.read_to_end(&mut decoded).unwrap();
+    assert_eq!(decoded, expected());
+}
+
+#[test]
 fn read_adapter_preserves_trailing_buffered_bytes() {
     let mut source = COMPRESSED.to_vec();
     source.extend_from_slice(b"tail");
