@@ -1070,6 +1070,32 @@ impl EncodingBundle {
         (best, distances)
     }
 
+    /// Moderate chunks whose greedy parse has a tiny literal share but a
+    /// compact command/distance alphabet (templated or structured data) can
+    /// favor the fragment matcher's stable-distance parse over greedy short
+    /// matches. The gate keeps fragment evaluation off normal inputs; callers
+    /// still compare the serialized sizes before choosing.
+    fn should_try_fragment_candidate(&self, input_len: usize) -> bool {
+        const MIN_SIZE: usize = 32 * 1024;
+        const MAX_SIZE: usize = 96 * 1024;
+        let literal_count = self.literal_frequencies.iter().sum::<usize>();
+        let command_symbols = self
+            .command_frequencies
+            .iter()
+            .filter(|&&frequency| frequency != 0)
+            .count();
+        let distance_symbols = self
+            .distance_frequencies
+            .iter()
+            .filter(|&&frequency| frequency != 0)
+            .count();
+        (MIN_SIZE..=MAX_SIZE).contains(&input_len)
+            && literal_count * 10 < input_len
+            && self.commands.len() >= 512
+            && command_symbols <= 96
+            && distance_symbols <= 36
+    }
+
     /// Include the already-written prefix when rounding candidates to bytes.
     fn write_best(
         &self,
@@ -1145,15 +1171,18 @@ pub(super) fn try_compress(input: &[u8], config: EncoderConfig) -> Option<Vec<u8
         );
     }
 
+    let header_bits = window_header_bits(config.window_bits());
+    if config.quality() == 2 && bundle.should_try_fragment_candidate(input.len()) {
+        let fragment = super::fragment::compress(input, config);
+        let greedy_bytes = (header_bits + bundle.single_body_bits(true, input.len())).div_ceil(8);
+        if fragment.len() < greedy_bytes {
+            return Some(fragment);
+        }
+    }
+
     let mut writer = BitWriter::default();
     write_window_bits(&mut writer, config.window_bits());
-    bundle.write_best(
-        &mut writer,
-        input,
-        true,
-        input.len(),
-        window_header_bits(config.window_bits()),
-    );
+    bundle.write_best(&mut writer, input, true, input.len(), header_bits);
     Some(writer.finish())
 }
 

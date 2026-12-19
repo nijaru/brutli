@@ -410,3 +410,60 @@ fn incremental_encoder_round_trips_literal_heavy_input() {
         assert_eq!(&decoded[..info.decoded_size], source);
     }
 }
+
+#[test]
+fn quality_two_templated_input_uses_fragment_candidate() {
+    use std::fmt::Write as _;
+
+    let mut source = String::new();
+    for i in 0..300 {
+        writeln!(
+            source,
+            "records.push({{id:{i}, group:'group-{}', value:{}, label:'generated-item-{i}'}});",
+            i % 13,
+            (i * 31) % 1000
+        )
+        .unwrap();
+        writeln!(
+            source,
+            "if (records[{i}].value % 2 === 0) {{ records[{i}].label = records[{i}].label.toUpperCase(); }}"
+        )
+        .unwrap();
+    }
+    let source = source.into_bytes();
+    let fragment = brutli::compress_with_quality(&source, 1).unwrap();
+    let encoded = brutli::compress_with_quality(&source, 2).unwrap();
+    assert!(encoded.len() <= fragment.len());
+    assert!(encoded.len() < source.len() / 10);
+
+    let options = brutli::EncoderOptions {
+        quality: 2,
+        window_bits: 22,
+        mode: brutli::EncoderMode::Generic,
+    };
+    let mut encoder = brutli::Encoder::with_options(options).unwrap();
+    let mut streamed = Vec::new();
+    let mut buffer = [0_u8; 97];
+    let mut consumed = 0_usize;
+    while consumed < source.len() {
+        let progress = encoder.process(&source[consumed..], &mut buffer);
+        consumed += progress.consumed;
+        streamed.extend_from_slice(&buffer[..progress.produced]);
+    }
+    loop {
+        let progress = encoder.finish(&mut buffer);
+        streamed.extend_from_slice(&buffer[..progress.produced]);
+        if matches!(progress.status, brutli::EncodeStatus::Done) {
+            break;
+        }
+    }
+    assert_eq!(streamed, encoded);
+    assert_eq!(decompress(&encoded, source.len()).unwrap(), source);
+    let mut decoded = vec![0; source.len() + 1];
+    let info = brotli_decompressor::brotli_decode(&encoded, &mut decoded);
+    assert!(matches!(
+        info.result,
+        brotli_decompressor::BrotliResult::ResultSuccess
+    ));
+    assert_eq!(&decoded[..info.decoded_size], source);
+}
