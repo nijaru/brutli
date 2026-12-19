@@ -1,4 +1,4 @@
-use super::bit_reader::BitReader;
+use super::bit_reader::{BitReader, BulkReader};
 
 const COMMAND_SYMBOL_COUNT: u16 = 704;
 
@@ -71,6 +71,19 @@ impl CommandDecoder {
             copy_length,
             implicit_distance_zero: self.implicit_distance_zero,
         })
+    }
+
+    #[inline(always)]
+    pub(super) fn decode_bulk(self, bits: &mut BulkReader<'_>) -> Command {
+        let count = u32::from(self.insert_extra_bits + self.copy_extra_bits);
+        let extra = bits.extra(count);
+        let insert = extra & ((1 << self.insert_extra_bits) - 1);
+        let copy = extra >> self.insert_extra_bits;
+        Command {
+            insert_length: usize::from(self.insert_base) + insert as usize,
+            copy_length: usize::from(self.copy_base) + copy as usize,
+            implicit_distance_zero: self.implicit_distance_zero,
+        }
     }
 
     const fn from_symbol(symbol: u16) -> Self {

@@ -16,6 +16,16 @@ const SHORT_COPY_MASKS: [u128; 17] = {
     masks
 };
 
+const SHORT_COPY_MASKS_U64: [u64; 9] = {
+    let mut masks = [0_u64; 9];
+    let mut count = 1;
+    while count <= 8 {
+        masks[count] = u64::MAX >> (64 - count * 8);
+        count += 1;
+    }
+    masks
+};
+
 /// Bytes before `start` belong to this call, possibly to earlier metablocks.
 /// Only older bytes live in the retained history.
 pub(super) struct Output<'a> {
@@ -128,29 +138,83 @@ impl History {
         // A single masked word avoids a variable-length memmove for short
         // matches. The load may overlap the store, but every selected byte
         // must already exist in one contiguous source before we write.
+        if count <= 8 && distance >= count && distance <= start && output.len() - start >= 8 {
+            // SAFETY: source `[start-distance, start-distance+count)` precedes
+            // destination `[start, start+8)` in `output`, and both 8-byte
+            // accesses fit inside the output slice.
+            unsafe {
+                let source = output.as_ptr().add(start - distance).cast::<u64>();
+                let target = output.as_mut_ptr().add(start).cast::<u64>();
+                let value = u64::from_le(source.read_unaligned());
+                let old = u64::from_le(target.read_unaligned());
+                let mask = SHORT_COPY_MASKS_U64[count];
+                target.write_unaligned(((value & mask) | (old & !mask)).to_le());
+            }
+            return Ok(count);
+        }
         if count <= 16 && distance >= count && output.len() - start >= 16 {
-            let source = if distance <= start {
-                &output[start - distance..]
-            } else if distance - start >= count {
-                let index = self.write.wrapping_sub(distance - start) & self.ring_mask;
-                &self.buffer[index..]
-            } else {
-                // The match starts in the ring and ends in this output.
-                &[]
-            };
-            if let Some(word) = source.first_chunk() {
-                let value = u128::from_le_bytes(*word);
-                let target = &mut output[start..start + 16];
-                let old = u128::from_le_bytes(target[..].try_into().unwrap());
-                // Select the first count bytes, preserving the caller's suffix.
-                #[cfg(target_arch = "x86_64")]
-                let mask = SHORT_COPY_MASKS[count];
-                // For an empty copy the shift is 128 and the mask is zero.
-                #[cfg(not(target_arch = "x86_64"))]
-                let mask = u128::MAX.checked_shr((128 - count * 8) as u32).unwrap_or(0);
-                target.copy_from_slice(&((value & mask) | (old & !mask)).to_le_bytes());
+            if distance <= start {
+                // SAFETY: source precedes destination and both 16-byte accesses
+                // fit inside `output`; the masked store preserves the suffix.
+                unsafe {
+                    let source = output.as_ptr().add(start - distance).cast::<u128>();
+                    let target = output.as_mut_ptr().add(start).cast::<u128>();
+                    let value = u128::from_le(source.read_unaligned());
+                    let old = u128::from_le(target.read_unaligned());
+                    #[cfg(target_arch = "x86_64")]
+                    let mask = SHORT_COPY_MASKS[count];
+                    #[cfg(not(target_arch = "x86_64"))]
+                    let mask = u128::MAX.checked_shr((128 - count * 8) as u32).unwrap_or(0);
+                    target.write_unaligned(((value & mask) | (old & !mask)).to_le());
+                }
                 return Ok(count);
             }
+            if distance - start >= count {
+                let index = self.write.wrapping_sub(distance - start) & self.ring_mask;
+                let source = &self.buffer[index..];
+                if let Some(word) = source.first_chunk() {
+                    let value = u128::from_le_bytes(*word);
+                    let target = &mut output[start..start + 16];
+                    let old = u128::from_le_bytes(target[..].try_into().unwrap());
+                    #[cfg(target_arch = "x86_64")]
+                    let mask = SHORT_COPY_MASKS[count];
+                    #[cfg(not(target_arch = "x86_64"))]
+                    let mask = u128::MAX.checked_shr((128 - count * 8) as u32).unwrap_or(0);
+                    target.copy_from_slice(&((value & mask) | (old & !mask)).to_le_bytes());
+                    return Ok(count);
+                }
+            }
+        }
+        if (17..=64).contains(&count)
+            && distance <= start
+            && distance >= count
+            && output.len() - start >= count
+        {
+            // SAFETY: `start >= distance >= count` and `start + count <=
+            // output.len()`, so source `[start-distance, start-distance+count)`
+            // lies before destination `[start, start+count)` inside `output`.
+            // Unaligned 16-byte copies cover the span with overlapping blocks;
+            // any overlap repeats identical source bytes.
+            unsafe {
+                let source = output.as_ptr().add(start - distance);
+                let target = output.as_mut_ptr().add(start);
+                if count <= 32 {
+                    let head = source.cast::<u128>().read_unaligned();
+                    let tail = source.add(count - 16).cast::<u128>().read_unaligned();
+                    target.cast::<u128>().write_unaligned(head);
+                    target.add(count - 16).cast::<u128>().write_unaligned(tail);
+                } else {
+                    let head0 = source.cast::<u128>().read_unaligned();
+                    let head1 = source.add(16).cast::<u128>().read_unaligned();
+                    let tail0 = source.add(count - 32).cast::<u128>().read_unaligned();
+                    let tail1 = source.add(count - 16).cast::<u128>().read_unaligned();
+                    target.cast::<u128>().write_unaligned(head0);
+                    target.add(16).cast::<u128>().write_unaligned(head1);
+                    target.add(count - 32).cast::<u128>().write_unaligned(tail0);
+                    target.add(count - 16).cast::<u128>().write_unaligned(tail1);
+                }
+            }
+            return Ok(count);
         }
         Ok(self.copy_general(output, start, distance, count))
     }
@@ -267,6 +331,35 @@ mod tests {
         assert_eq!(history.copy_into(4, 4, &mut output), Ok(4));
         assert_eq!(&output, b"abcd");
         assert_eq!(history.previous_bytes(), (b'd', b'c'));
+    }
+
+    #[test]
+    fn fast_non_overlapping_copies_preserve_unwritten_bytes() {
+        let history = History::new(10);
+        for count in [2_usize, 4, 8, 9, 16, 17, 32, 33, 64] {
+            for distance in [count, count + 1, 37, 64] {
+                if distance < count {
+                    continue;
+                }
+                let start = 96_usize;
+                let mut output = vec![0u8; start + count + 16];
+                for (index, byte) in output[..start].iter_mut().enumerate() {
+                    *byte = (index * 37 + 11) as u8;
+                }
+                let expected: Vec<u8> = (0..count)
+                    .map(|offset| output[start - distance + offset])
+                    .collect();
+                output[start + count..].fill(0xee);
+                let prefix = output[..start].to_vec();
+                assert_eq!(
+                    history.copy_at(&mut output, start, distance, count),
+                    Ok(count)
+                );
+                assert_eq!(&output[start..start + count], expected.as_slice());
+                assert!(output[start + count..].iter().all(|&byte| byte == 0xee));
+                assert_eq!(&output[..start], prefix.as_slice());
+            }
+        }
     }
 
     #[test]

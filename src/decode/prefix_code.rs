@@ -329,7 +329,7 @@ impl PrefixCode {
         }
 
         let max = counts.iter().rposition(|&n| n != 0).unwrap();
-        let root_size = 1 << max.min(ROOT_BITS);
+        let root_size = 1 << ROOT_BITS;
         let mask = root_size - 1;
         let mut widths = [0_u8; 1 << ROOT_BITS];
         // The stream presents the first code bit in the low bit of a byte.

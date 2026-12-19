@@ -9,6 +9,53 @@ use super::history::{HistoryError, Output};
 use super::prefix_code::PrefixCode;
 use crate::dictionary::{self, DictionaryError};
 
+// Bulk decoding reserves enough input for every possible 15-bit literal code.
+// Refill the 64-bit reservoir without repeating bounds checks on the hot path.
+macro_rules! refill_bulk_word {
+    ($word:ident, $available:ident, $tail:ident) => {
+        if $available < 15 {
+            // SAFETY: callers of the bulk literal loops keep at least eight
+            // bytes in `tail` before every refill (see BulkReader budgets).
+            let next = u64::from_le(unsafe { $tail.as_ptr().cast::<u64>().read_unaligned() });
+            let advance = (63 - $available) / 8;
+            // SAFETY: `advance <= 7` and the invariant above keeps the slice
+            // nonempty past that offset.
+            $tail = unsafe { $tail.get_unchecked(advance as usize..) };
+            $word |= next << $available;
+            $available += advance * 8;
+        }
+    };
+}
+
+// Decode four bytes per loop iteration to amortize loop control in the
+// literal-heavy paths while keeping each code step sequential.
+macro_rules! decode_chunks4 {
+    ($output:expr, $byte:ident, $body:block) => {{
+        let (chunks, remainder) = $output.as_chunks_mut::<4>();
+        for chunk in chunks {
+            {
+                let $byte = &mut chunk[0];
+                $body
+            }
+            {
+                let $byte = &mut chunk[1];
+                $body
+            }
+            {
+                let $byte = &mut chunk[2];
+                $body
+            }
+            {
+                let $byte = &mut chunk[3];
+                $body
+            }
+        }
+        for $byte in remainder {
+            $body
+        }
+    }};
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum CompressedStatus {
     NeedInput,
@@ -415,9 +462,7 @@ impl CompressedBlock {
             && self.command_blocks.remaining() != 0
             && self.distance_blocks.remaining() != 0
         {
-            let cmd = CommandDecoder::new(bits.symbol(command_tree))
-                .decode_with(|n| Some(bits.extra(n)))
-                .expect("bulk input covers command extras");
+            let cmd = CommandDecoder::new(bits.symbol(command_tree)).decode_bulk(&mut bits);
             self.command_blocks.consume(1);
             if cmd.insert_length > MAX_BULK_LITERALS
                 || cmd.insert_length > self.literal_blocks.remaining()
@@ -447,14 +492,12 @@ impl CompressedBlock {
             } else {
                 let sym = bits.symbol(distance_trees[usize::from(distance_context(len))]);
                 self.distance_blocks.consume(1);
-                let distance = recent_distances
-                    .decode_with(
-                        sym,
-                        header.distance_postfix_bits,
-                        header.num_direct_distance_codes,
-                        |n| Some(bits.extra(n)),
-                    )?
-                    .expect("bulk input covers distance extras");
+                let distance = recent_distances.decode_bulk(
+                    sym,
+                    header.distance_postfix_bits,
+                    header.num_direct_distance_codes,
+                    &mut bits,
+                )?;
                 (distance, sym != 0)
             };
             let limit = history.distance_limit(pos);
@@ -599,18 +642,24 @@ impl<'a> LiteralBlock<'a> {
     ) -> BulkReader<'b> {
         use super::prefix_code::lookup_full;
         let (mut word, mut available, mut tail) = bits.into_parts();
-        for byte in output {
-            if available < 15 {
-                let next = u64::from_le_bytes(*tail.first_chunk().unwrap());
-                let advance = (63 - available) / 8;
-                tail = &tail[advance as usize..];
-                word |= next << available;
-                available += advance * 8;
-            }
-            let (literal, n, _) = lookup_full(table, word as usize);
-            word >>= n;
-            available -= u32::from(n);
-            *byte = literal as u8;
+        macro_rules! decode_one {
+            ($byte:expr) => {{
+                refill_bulk_word!(word, available, tail);
+                let (literal, n, _) = lookup_full(table, word as usize);
+                word >>= n;
+                available -= u32::from(n);
+                *$byte = literal as u8;
+            }};
+        }
+        let (chunks, remainder) = output.as_chunks_mut::<4>();
+        for chunk in chunks {
+            decode_one!(&mut chunk[0]);
+            decode_one!(&mut chunk[1]);
+            decode_one!(&mut chunk[2]);
+            decode_one!(&mut chunk[3]);
+        }
+        for byte in remainder {
+            decode_one!(byte);
         }
         BulkReader::from_parts(word, available, tail)
     }
@@ -628,38 +677,26 @@ impl<'a> LiteralBlock<'a> {
         let mut context = usize::from(self.mode.id(prev, prev2));
         if self.tagged {
             let mut second = self.mode.second_bits(prev);
-            for byte in output {
-                if available < 15 {
-                    let next = u64::from_le_bytes(*tail.first_chunk().unwrap());
-                    let advance = (63 - available) / 8;
-                    tail = &tail[advance as usize..];
-                    word |= next << available;
-                    available += advance * 8;
-                }
+            decode_chunks4!(output, byte, {
+                refill_bulk_word!(word, available, tail);
                 let (literal, n, next_second) = lookup_full(tables[context & 63], word as usize);
                 word >>= n;
                 available -= u32::from(n);
                 *byte = literal as u8;
                 context = usize::from((literal >> 8) as u8 | second);
                 second = next_second;
-            }
+            });
         } else {
             let mut prev = prev;
-            for byte in output {
-                if available < 15 {
-                    let next = u64::from_le_bytes(*tail.first_chunk().unwrap());
-                    let advance = (63 - available) / 8;
-                    tail = &tail[advance as usize..];
-                    word |= next << available;
-                    available += advance * 8;
-                }
+            decode_chunks4!(output, byte, {
+                refill_bulk_word!(word, available, tail);
                 let (literal, n, _) = lookup_full(tables[context & 63], word as usize);
                 word >>= n;
                 available -= u32::from(n);
                 *byte = literal as u8;
                 context = usize::from(self.mode.id(*byte, prev));
                 prev = *byte;
-            }
+            });
         }
         BulkReader::from_parts(word, available, tail)
     }
@@ -699,14 +736,8 @@ impl<'a> LiteralBlock<'a> {
                 *tree = &self.trees[usize::from(index)];
             }
             let mut context = self.mode.id(prev, prev2);
-            for byte in output {
-                if available < 15 {
-                    let next = u64::from_le_bytes(*tail.first_chunk().unwrap());
-                    let advance = (63 - available) / 8;
-                    tail = &tail[advance as usize..];
-                    word |= next << available;
-                    available += advance * 8;
-                }
+            decode_chunks4!(output, byte, {
+                refill_bulk_word!(word, available, tail);
                 let second = if self.tagged {
                     self.mode.second_bits(prev)
                 } else {
@@ -722,43 +753,31 @@ impl<'a> LiteralBlock<'a> {
                     self.mode.id(*byte, prev)
                 };
                 prev = *byte;
-            }
+            });
             return BulkReader::from_parts(word, available, tail);
         }
         let mut context = usize::from(self.mode.id(prev, prev2));
         if self.tagged {
             let mut second = self.mode.second_bits(prev);
-            for byte in output {
-                if available < 15 {
-                    let next = u64::from_le_bytes(*tail.first_chunk().unwrap());
-                    let advance = (63 - available) / 8;
-                    tail = &tail[advance as usize..];
-                    word |= next << available;
-                    available += advance * 8;
-                }
+            decode_chunks4!(output, byte, {
+                refill_bulk_word!(word, available, tail);
                 let (literal, n, next_second) = tables[context & 63].lookup_tagged(word as usize);
                 word >>= n;
                 available -= u32::from(n);
                 *byte = literal as u8;
                 context = usize::from((literal >> 8) as u8 | second);
                 second = next_second;
-            }
+            });
         } else {
-            for byte in output {
-                if available < 15 {
-                    let next = u64::from_le_bytes(*tail.first_chunk().unwrap());
-                    let advance = (63 - available) / 8;
-                    tail = &tail[advance as usize..];
-                    word |= next << available;
-                    available += advance * 8;
-                }
+            decode_chunks4!(output, byte, {
+                refill_bulk_word!(word, available, tail);
                 let (literal, n, _) = tables[context & 63].lookup_tagged(word as usize);
                 word >>= n;
                 available -= u32::from(n);
                 *byte = literal as u8;
                 context = usize::from(self.mode.id(*byte, prev));
                 prev = *byte;
-            }
+            });
         }
         BulkReader::from_parts(word, available, tail)
     }
