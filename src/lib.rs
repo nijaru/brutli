@@ -330,11 +330,14 @@ impl Encoder {
 
     /// Consumes uncompressed input and writes compressed bytes into `output`.
     ///
-    /// All supplied input is consumed in one call; `output.len()` bounds the
-    /// bytes drained. A `NeedOutput` result means the output slice filled;
-    /// call again (with more input or the same input remainder) to drain. A
-    /// `NeedInput` result means the encoder has consumed everything and needs
-    /// more input or [`Self::finish`].
+    /// Before [`Self::finish`], each call consumes all supplied input. On
+    /// [`EncodeStatus::NeedOutput`], call again with empty input to drain
+    /// queued bytes without buffering more data. [`EncodeStatus::NeedInput`]
+    /// means the encoder needs more input or a call to [`Self::finish`].
+    ///
+    /// After the first call to [`Self::finish`], `process` consumes no input
+    /// and only drains queued bytes. It returns [`EncodeStatus::Done`] when
+    /// no output remains.
     pub fn process(&mut self, input: &[u8], output: &mut [u8]) -> EncodeProgress {
         self.core.process(input, output)
     }
@@ -344,8 +347,7 @@ impl Encoder {
     /// output.
     ///
     /// If output fills first, call `finish` again with additional output
-    /// space. Once [`EncodeStatus::Done`] is returned the encoder accepts no
-    /// further input.
+    /// space. No further input is accepted, even while output is pending.
     pub fn finish(&mut self, output: &mut [u8]) -> EncodeProgress {
         self.core.finish(output)
     }

@@ -81,13 +81,10 @@ impl StreamEncoder {
     /// All supplied input is consumed in one call; output is the bounded
     /// resource.
     ///
-    /// Returns `consumed = 0, status = Done` when the stream has already been
-    /// terminated: input supplied after completion is not consumed.
+    /// After `finish`, only drain pending bytes without accepting more input.
     pub(crate) fn process(&mut self, input: &[u8], output: &mut [u8]) -> EncodeProgress {
         if self.finished {
-            let mut progress = self.drain(output);
-            progress.status = EncodeStatus::Done;
-            return progress;
+            return self.drain(output);
         }
         let mut remaining = input;
 

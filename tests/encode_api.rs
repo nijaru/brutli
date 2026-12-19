@@ -297,6 +297,34 @@ fn incremental_encoder_drains_large_streams_incrementally() {
 }
 
 #[test]
+fn process_after_finish_drains_before_reporting_done() {
+    use brutli::{EncodeStatus, Encoder};
+
+    let input = b"a stream with more than one byte of output";
+    let expected = brutli::compress(input);
+    let mut encoder = Encoder::new();
+    assert_eq!(encoder.process(input, &mut []).consumed, input.len());
+    assert_eq!(encoder.finish(&mut []).status, EncodeStatus::NeedOutput);
+
+    for (index, &expected_byte) in expected.iter().enumerate() {
+        let mut byte = [0];
+        let progress = encoder.process(b"too late", &mut byte);
+        assert_eq!(progress.consumed, 0);
+        assert_eq!(progress.produced, 1);
+        assert_eq!(byte[0], expected_byte);
+        let last = index + 1 == expected.len();
+        assert_eq!(
+            progress.status,
+            if last {
+                EncodeStatus::Done
+            } else {
+                EncodeStatus::NeedOutput
+            }
+        );
+    }
+}
+
+#[test]
 fn incremental_encoder_rejects_input_after_done() {
     let mut encoder = brutli::Encoder::new();
     let mut buffer = [0_u8; 32];
