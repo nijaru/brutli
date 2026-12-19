@@ -31,6 +31,9 @@ jobs:
       - name: Check decoder table and copy invariants
         run: |
           cargo miri test --lib -- \
+            compressed_decoder_resumes_across_input_slices \
+            window_limit_is_checked_before_history_initialization \
+            resumes_when_output_is_full \
             bulk_command_budget_covers_maximum_widths_at_every_alignment \
             full_table_covers_every_key_at_maximum_depth \
             materialized_single_leaf_uses_no_input_bits \

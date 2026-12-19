@@ -30,6 +30,8 @@ jobs:
         run: cargo clippy --all-targets --all-features -- -D warnings
       - name: Test
         run: cargo test --all-features
+      - name: Check all qualities, windows and modes
+        run: cargo test --release --test stream_matrix -- --ignored
       - name: Check documentation
         env:
           RUSTDOCFLAGS: -D warnings

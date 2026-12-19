@@ -71,6 +71,9 @@ corpora out of the package unless redistribution rights are clear.
 - Run CI with the reference CLI installed. Check the library on the minimum
   supported Rust version and run the full suite on stable ARM64 and x86-64.
   Include incremental and one-shot APIs, I/O adapters and terminal errors.
+  Run `cargo test --release --test stream_matrix -- --ignored` separately:
+  it checks every quality and window with rust-brotli streams and all three
+  Brutli encoder modes against an independent decoder.
 - Run the [fuzz workflow](.github/workflows/fuzz.yml) manually on the candidate.
   Push runs skip Miri. Replay known malformed and adversarial inputs and
   investigate any crash, timeout or disagreement with an independent codec.
