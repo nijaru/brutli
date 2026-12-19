@@ -57,6 +57,25 @@ impl StreamEncoder {
         }
     }
 
+    /// Grow geometrically, but never past the largest window needed for one
+    /// chunk plus retained history. Plain Vec doubling would double the chunk
+    /// cap to 32 MiB before the first emission and keep that capacity around.
+    fn reserve_window(&mut self, additional: usize) {
+        let required = self.window.len() + additional;
+        if required <= self.window.capacity() {
+            return;
+        }
+        let history = if self.config.quality() <= 1 {
+            0
+        } else {
+            self.config.max_backward_distance()
+        };
+        let max_capacity = self.chunk_cap() + history + 2;
+        let mut target = self.window.capacity().saturating_mul(2).max(required);
+        target = target.min(max_capacity).max(required);
+        self.window.reserve_exact(target - self.window.len());
+    }
+
     /// Consumes input, emitting one chunk (metablock or fragment) each time
     /// the cap is exceeded, and drains completed output bytes into `output`.
     /// All supplied input is consumed in one call; output is the bounded
@@ -80,6 +99,7 @@ impl StreamEncoder {
             // single last metablock instead of a non-last one plus a
             // terminating empty metablock).
             let fill = (self.chunk_cap() + 1 - pending).min(remaining.len());
+            self.reserve_window(fill);
             self.window.extend_from_slice(&remaining[..fill]);
             remaining = &remaining[fill..];
 
@@ -386,6 +406,30 @@ mod tests {
         ));
         assert_eq!(info.decoded_size, source.len());
         assert_eq!(&decoded[..info.decoded_size], &source[..]);
+    }
+
+    #[test]
+    fn streaming_window_capacity_is_bounded() {
+        let config = EncoderConfig::new(10, 1, crate::EncoderMode::Generic).unwrap();
+        let mut encoder = StreamEncoder::new(config);
+        let source = vec![0x5a_u8; 4096];
+        let mut output = Vec::new();
+        let mut buffer = [0_u8; 128];
+        let mut consumed = 0_usize;
+        while consumed < source.len() {
+            let progress = encoder.process(&source[consumed..], &mut buffer);
+            consumed += progress.consumed;
+            output.extend_from_slice(&buffer[..progress.produced]);
+        }
+        loop {
+            let progress = encoder.finish(&mut buffer);
+            output.extend_from_slice(&buffer[..progress.produced]);
+            if matches!(progress.status, EncodeStatus::Done) {
+                break;
+            }
+        }
+        assert!(encoder.window.capacity() <= (1 << 10) + 2);
+        assert_eq!(decompress(&output, source.len()).unwrap(), source);
     }
 
     #[test]
