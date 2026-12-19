@@ -138,6 +138,7 @@ impl CompressedBlock {
         if trees.literal.len() > 1 {
             let mode = LiteralContextMode::from_bits(header.literal_context_modes[0]);
             for tree in &mut trees.literal {
+                tree.materialize_single();
                 tree.tag_literals(mode);
             }
         }
@@ -441,10 +442,14 @@ impl CompressedBlock {
             ..
         } = self;
         let mut bits = BulkReader::new(reader, &input[*input_cursor..]);
-        let command_tree = &codes.command[self.command_blocks.block_type()];
+        let command_tree = super::prefix_code::BulkTree::from_code(
+            &codes.command[self.command_blocks.block_type()],
+        );
         let base = self.distance_blocks.block_type() * 4;
         let distance_trees: [_; 4] = std::array::from_fn(|i| {
-            &codes.distance[usize::from(header.distance_context_map[base + i])]
+            super::prefix_code::BulkTree::from_code(
+                &codes.distance[usize::from(header.distance_context_map[base + i])],
+            )
         });
         let literals = LiteralBlock::new(header, codes, self.literal_blocks.block_type());
         let single_tree = literals.resolve_single();
@@ -462,7 +467,7 @@ impl CompressedBlock {
             && self.command_blocks.remaining() != 0
             && self.distance_blocks.remaining() != 0
         {
-            let cmd = CommandDecoder::new(bits.symbol(command_tree)).decode_bulk(&mut bits);
+            let cmd = CommandDecoder::new(bits.symbol_tree(command_tree)).decode_bulk(&mut bits);
             self.command_blocks.consume(1);
             if cmd.insert_length > MAX_BULK_LITERALS
                 || cmd.insert_length > self.literal_blocks.remaining()
@@ -490,7 +495,7 @@ impl CompressedBlock {
             let (distance, update) = if cmd.implicit_distance_zero {
                 (recent_distances.last(), false)
             } else {
-                let sym = bits.symbol(distance_trees[usize::from(distance_context(len))]);
+                let sym = bits.symbol_tree(distance_trees[usize::from(distance_context(len))]);
                 self.distance_blocks.consume(1);
                 let distance = recent_distances.decode_bulk(
                     sym,
@@ -531,7 +536,7 @@ impl CompressedBlock {
 #[derive(Clone, Copy)]
 enum SingleTree<'a> {
     None,
-    Full(&'a [super::prefix_code::Entry]),
+    Full(&'a super::prefix_code::Entry),
     Table(super::prefix_code::TableRef<'a>),
     Symbol(u8),
 }
@@ -613,22 +618,23 @@ impl<'a> LiteralBlock<'a> {
         let Some(tree) = self.single_tree() else {
             return SingleTree::None;
         };
-        if let Some(entries) = tree.full_table() {
-            SingleTree::Full(entries)
+        if let Some(symbol) = tree.single_symbol() {
+            SingleTree::Symbol(symbol)
+        } else if let Some(entry) = tree.full_entry() {
+            SingleTree::Full(entry)
         } else if let Some(table) = tree.table_ref() {
             SingleTree::Table(table)
-        } else if let PrefixCode::Single(symbol) = tree {
-            SingleTree::Symbol(*symbol as u8)
         } else {
             SingleTree::None
         }
     }
 
     #[inline(always)]
-    fn full_tables(&self) -> Option<[&'a [super::prefix_code::Entry]; 64]> {
-        let mut tables = [&[][..]; 64];
+    fn full_tables(&self) -> Option<[&'a super::prefix_code::Entry; 64]> {
+        let first = self.trees.first()?.full_entry()?;
+        let mut tables = [first; 64];
         for (table, &index) in tables.iter_mut().zip(self.map) {
-            *table = self.trees[usize::from(index)].full_table()?;
+            *table = self.trees[usize::from(index)].full_entry()?;
         }
         Some(tables)
     }
@@ -638,7 +644,7 @@ impl<'a> LiteralBlock<'a> {
         &self,
         output: &mut [u8],
         bits: BulkReader<'b>,
-        table: &[super::prefix_code::Entry],
+        table: &super::prefix_code::Entry,
     ) -> BulkReader<'b> {
         use super::prefix_code::lookup_full;
         let (mut word, mut available, mut tail) = bits.into_parts();
@@ -670,7 +676,7 @@ impl<'a> LiteralBlock<'a> {
         output: &mut [u8],
         (prev, prev2): (u8, u8),
         bits: BulkReader<'b>,
-        tables: &[&[super::prefix_code::Entry]; 64],
+        tables: &[&super::prefix_code::Entry; 64],
     ) -> BulkReader<'b> {
         use super::prefix_code::lookup_full;
         let (mut word, mut available, mut tail) = bits.into_parts();
@@ -679,7 +685,10 @@ impl<'a> LiteralBlock<'a> {
             let mut second = self.mode.second_bits(prev);
             decode_chunks4!(output, byte, {
                 refill_bulk_word!(word, available, tail);
-                let (literal, n, next_second) = lookup_full(tables[context & 63], word as usize);
+                debug_assert!(context < 64);
+                // SAFETY: context ids are six-bit values by construction.
+                let table = unsafe { tables.get_unchecked(context) };
+                let (literal, n, next_second) = lookup_full(table, word as usize);
                 word >>= n;
                 available -= u32::from(n);
                 *byte = literal as u8;
@@ -690,7 +699,10 @@ impl<'a> LiteralBlock<'a> {
             let mut prev = prev;
             decode_chunks4!(output, byte, {
                 refill_bulk_word!(word, available, tail);
-                let (literal, n, _) = lookup_full(tables[context & 63], word as usize);
+                debug_assert!(context < 64);
+                // SAFETY: context ids are six-bit values by construction.
+                let table = unsafe { tables.get_unchecked(context) };
+                let (literal, n, _) = lookup_full(table, word as usize);
                 word >>= n;
                 available -= u32::from(n);
                 *byte = literal as u8;

@@ -85,6 +85,26 @@ impl<'a> BulkReader<'a> {
     }
 
     #[inline(always)]
+    pub(super) fn symbol_tree(&mut self, tree: super::prefix_code::BulkTree<'_>) -> u16 {
+        use super::prefix_code::{BulkTree, lookup_table};
+        match tree {
+            BulkTree::Single(symbol) => symbol,
+            BulkTree::Table(root) => {
+                if self.bits < 15 {
+                    self.refill();
+                }
+                let key = self.word as usize;
+                // SAFETY: `BulkTree::Table` points at a complete full-root table.
+                let (symbol, n) = unsafe { lookup_table(root as *const _, key) };
+                self.word >>= n;
+                self.bits -= u32::from(n);
+                symbol
+            }
+            BulkTree::General(tree) => self.symbol(tree),
+        }
+    }
+
+    #[inline(always)]
     pub(super) fn extra(&mut self, n: u32) -> u64 {
         debug_assert!(n <= 48);
         if self.bits < n {

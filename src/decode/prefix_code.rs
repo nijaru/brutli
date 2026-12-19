@@ -38,7 +38,9 @@ pub(super) enum PrefixCode {
 }
 
 /// Leaves store the symbol and total bit count. Branches store the offset
-/// and mask of a secondary table, with bits == 0.
+/// and low six mask bits of a secondary table in the high byte of `mask`,
+/// with the high bit set and `bits == 0`. A zero-length single-symbol leaf
+/// also has `bits == 0` but leaves the branch marker clear.
 ///
 /// Other architectures benefit from one packed 32-bit lookup word; x86-64
 /// gets better scheduling from directly loadable fields.
@@ -67,7 +69,7 @@ impl Entry {
         Self {
             value: offset,
             bits: 0,
-            mask,
+            mask: mask | 0x80,
         }
     }
 
@@ -88,7 +90,7 @@ impl Entry {
 
     #[inline(always)]
     const fn mask(self) -> u8 {
-        self.mask
+        self.mask & 0x7f
     }
 
     #[inline(always)]
@@ -96,19 +98,45 @@ impl Entry {
         self.value as u32 | (self.bits as u32) << 16 | (self.mask as u32) << 24
     }
 
+    // Secondary masks are at most 63, so the high bit marks branches.
+    #[inline(always)]
+    const fn is_branch(self) -> bool {
+        self.mask & 0x80 != 0
+    }
+
+    #[inline(always)]
+    const fn is_single(&self) -> bool {
+        self.bits & 0x0f == 0 && self.mask & 0x80 == 0
+    }
+
+    #[inline(always)]
+    const fn zero_leaf(symbol: u16) -> Self {
+        Self {
+            value: symbol,
+            bits: 0,
+            mask: 0,
+        }
+    }
+
     #[inline(always)]
     fn tag_leaf(&mut self, mode: super::context::LiteralContextMode) {
-        let length = self.bits;
-        if length & 0x0f != 0 {
-            let byte = self.value as u8;
-            self.value = u16::from_le_bytes([byte, mode.previous_bits(byte)]);
-            self.bits = (length & 0x0f) | (mode.second_bits(byte) << 4);
+        let length = self.bits & 0x0f;
+        if length == 0 {
+            if !self.is_branch() {
+                let byte = self.value as u8;
+                self.value = u16::from_le_bytes([byte, mode.previous_bits(byte)]);
+                self.bits = mode.second_bits(byte) << 4;
+            }
+            return;
         }
+        let byte = self.value as u8;
+        self.value = u16::from_le_bytes([byte, mode.previous_bits(byte)]);
+        self.bits = length | (mode.second_bits(byte) << 4);
     }
 }
 
 /// Low 16 bits hold the symbol or secondary offset, then the bit count and
-/// secondary mask. Branches have bits == 0.
+/// secondary mask. Branches have bits == 0 and the high mask bit set.
 #[cfg(not(target_arch = "x86_64"))]
 #[derive(Debug, Clone, Copy, Default)]
 pub(super) struct Entry(u32);
@@ -122,7 +150,7 @@ impl Entry {
 
     #[inline(always)]
     const fn branch(offset: u16, mask: u8) -> Self {
-        Self(offset as u32 | (mask as u32) << 24)
+        Self(offset as u32 | ((mask | 0x80) as u32) << 24)
     }
 
     #[inline(always)]
@@ -142,7 +170,7 @@ impl Entry {
 
     #[inline(always)]
     const fn mask(self) -> u8 {
-        (self.0 >> 24) as u8
+        ((self.0 >> 24) as u8) & 0x7f
     }
 
     #[inline(always)]
@@ -150,16 +178,39 @@ impl Entry {
         self.0
     }
 
+    // Secondary masks are at most 63, so the high bit marks branches.
+    #[inline(always)]
+    const fn is_branch(self) -> bool {
+        (self.0 >> 24) & 0x80 != 0
+    }
+
+    #[inline(always)]
+    const fn is_single(&self) -> bool {
+        self.bits() == 0 && (self.0 >> 24) & 0x80 == 0
+    }
+
+    #[inline(always)]
+    const fn zero_leaf(symbol: u16) -> Self {
+        Self(symbol as u32)
+    }
+
     #[inline(always)]
     fn tag_leaf(&mut self, mode: super::context::LiteralContextMode) {
         let length = self.bits();
-        if length != 0 {
-            let byte = self.value() as u8;
-            self.0 = (self.0 & 0xff00_0000)
-                | u32::from(byte)
-                | u32::from(mode.previous_bits(byte)) << 8
-                | u32::from(length | (mode.second_bits(byte) << 4)) << 16;
+        if length == 0 {
+            if !self.is_branch() {
+                let byte = self.value() as u8;
+                self.0 = u32::from(byte)
+                    | u32::from(mode.previous_bits(byte)) << 8
+                    | u32::from(mode.second_bits(byte)) << 20;
+            }
+            return;
         }
+        let byte = self.value() as u8;
+        self.0 = (self.0 & 0xff00_0000)
+            | u32::from(byte)
+            | u32::from(mode.previous_bits(byte)) << 8
+            | u32::from(length | (mode.second_bits(byte) << 4)) << 16;
     }
 }
 
@@ -210,7 +261,7 @@ impl<'a> TableRef<'a> {
         // SAFETY: tables are complete prefix codes; `from_symbols` fills
         // every reachable entry and `mask` covers the allocated root.
         let mut entry = unsafe { *self.entries.get_unchecked(root) };
-        if entry.bits() == 0 {
+        if entry.is_branch() {
             let index =
                 usize::from(entry.value()) + ((key >> ROOT_BITS) & usize::from(entry.mask()));
             debug_assert!(index < self.entries.len());
@@ -223,33 +274,74 @@ impl<'a> TableRef<'a> {
 }
 
 #[inline(always)]
-pub(super) fn lookup_full(entries: &[Entry], key: usize) -> (u16, u8, u8) {
-    let root = key & FULL_ROOT_MASK;
-    debug_assert!(root < entries.len());
-    let ptr = entries.as_ptr();
+pub(super) fn lookup_full(root: &Entry, key: usize) -> (u16, u8, u8) {
+    let ptr = root as *const Entry;
     // Entry is four bytes on every target: symbol/offset, bit count and
     // context tag in the high nibble, then the secondary mask.
-    // SAFETY: the size assertion above guarantees the layout, `root` is within
-    // the root table, and unaligned reads tolerate a 2-byte-aligned allocation.
-    let mut raw = unsafe { ptr.add(root).cast::<u32>().read_unaligned() };
-    let mut bits = (raw >> 16) as u8;
-    if bits & 0x0f == 0 {
-        let index = (raw & 0xffff) as usize + ((key >> ROOT_BITS) & ((raw >> 24) as usize));
-        debug_assert!(index < entries.len());
-        // SAFETY: the secondary table lies inside the same allocation.
+    // SAFETY: callers pass the first entry of a complete full-root table;
+    // root and secondary indices stay inside its allocation, and unaligned
+    // reads tolerate a 2-byte-aligned allocation.
+    let mut raw = unsafe { ptr.add(key & FULL_ROOT_MASK).cast::<u32>().read_unaligned() };
+    if (raw >> 24) & 0x80 != 0 {
+        let index =
+            (raw & 0xffff) as usize + ((key >> ROOT_BITS) & (((raw >> 24) & 0x7f) as usize));
         raw = unsafe { ptr.add(index).cast::<u32>().read_unaligned() };
-        bits = (raw >> 16) as u8;
     }
+    let bits = (raw >> 16) as u8;
     ((raw & 0xffff) as u16, bits & 0x0f, bits >> 4)
+}
+
+/// Look up a symbol in a full-root table without the literal context tag.
+///
+/// # Safety
+/// `root` must point to the first entry of a complete full-root table.
+#[inline(always)]
+pub(super) unsafe fn lookup_table(root: *const Entry, key: usize) -> (u16, u8) {
+    // SAFETY: callers pass the root of a complete full-root table; root and
+    // secondary offsets stay inside its allocation, as in `lookup_full`.
+    let mut raw = unsafe {
+        root.add(key & FULL_ROOT_MASK)
+            .cast::<u32>()
+            .read_unaligned()
+    };
+    if (raw >> 24) & 0x80 != 0 {
+        let index =
+            (raw & 0xffff) as usize + ((key >> ROOT_BITS) & (((raw >> 24) & 0x7f) as usize));
+        raw = unsafe { root.add(index).cast::<u32>().read_unaligned() };
+    }
+    let bits = (raw >> 16) as u8;
+    ((raw & 0xffff) as u16, bits & 0x0f)
+}
+
+// Resolve command and distance trees once per bulk run: full tables become a
+// direct root pointer, avoiding the enum and boxed-slice pointer chase.
+#[derive(Clone, Copy)]
+pub(super) enum BulkTree<'a> {
+    Single(u16),
+    Table(&'a Entry),
+    General(&'a PrefixCode),
+}
+
+impl<'a> BulkTree<'a> {
+    #[inline(always)]
+    pub(super) fn from_code(code: &'a PrefixCode) -> Self {
+        match code {
+            PrefixCode::Single(symbol) => Self::Single(*symbol),
+            PrefixCode::Table { mask, entries } if *mask == FULL_ROOT_MASK => {
+                Self::Table(entries.first().expect("full root table is nonempty"))
+            }
+            _ => Self::General(code),
+        }
+    }
 }
 
 pub(super) const FULL_ROOT_MASK: usize = (1 << ROOT_BITS) - 1;
 
 impl PrefixCode {
     #[inline(always)]
-    pub(super) fn full_table(&self) -> Option<&[Entry]> {
+    pub(super) fn full_entry(&self) -> Option<&Entry> {
         match self {
-            Self::Table { mask, entries } if *mask == FULL_ROOT_MASK => Some(entries),
+            Self::Table { mask, entries } if *mask == FULL_ROOT_MASK => entries.first(),
             _ => None,
         }
     }
@@ -283,6 +375,29 @@ impl PrefixCode {
 
     pub(super) fn single(symbol: u16) -> Self {
         Self::Single(symbol)
+    }
+
+    /// Give a single-symbol literal tree a full root table so mixed
+    /// contextual blocks can stay on the bulk table path.
+    pub(super) fn materialize_single(&mut self) {
+        if let Self::Single(symbol) = *self {
+            let entries = vec![Entry::zero_leaf(symbol); 1 << ROOT_BITS].into_boxed_slice();
+            *self = Self::Table {
+                mask: FULL_ROOT_MASK,
+                entries,
+            };
+        }
+    }
+
+    /// Report a tree that emits one symbol without consuming input bits.
+    pub(super) fn single_symbol(&self) -> Option<u8> {
+        match self {
+            Self::Single(symbol) => Some(*symbol as u8),
+            Self::Table { entries, .. } => entries
+                .first()
+                .filter(|entry| entry.is_single())
+                .map(|entry| entry.value() as u8),
+        }
     }
 
     #[cfg(test)]
@@ -402,7 +517,7 @@ impl PrefixCode {
                 // SAFETY: tables are complete prefix codes; every bit pattern
                 // selects an entry written by `from_symbols`.
                 let mut entry = unsafe { *entries.get_unchecked(root) };
-                if entry.bits() == 0 {
+                if entry.is_branch() {
                     let index = usize::from(entry.value())
                         + ((key >> ROOT_BITS) & usize::from(entry.mask()));
                     debug_assert!(index < entries.len());
@@ -617,5 +732,29 @@ mod tests {
             PrefixCode::from_code_lengths(&[1, 16]).unwrap_err(),
             PrefixCodeError::InvalidCodeLength
         );
+    }
+    #[test]
+    fn materialized_single_leaf_uses_no_input_bits() {
+        use super::lookup_full;
+        use crate::decode::context::LiteralContextMode;
+
+        let mode = LiteralContextMode::Utf8;
+        let mut code = PrefixCode::single(0x41);
+        code.materialize_single();
+        code.tag_literals(mode);
+
+        assert_eq!(code.single_symbol(), Some(0x41));
+        let root = code.full_entry().unwrap();
+        let (value, bits, second) = lookup_full(root, 0);
+        assert_eq!(bits, 0);
+        assert_eq!(value as u8, 0x41);
+        assert_eq!((value >> 8) as u8, mode.previous_bits(0x41));
+        assert_eq!(second, mode.second_bits(0x41));
+        assert_eq!(code.lookup(0), (value, 0));
+
+        let mut reader = BitReader::default();
+        let mut cursor = 0;
+        assert_eq!(code.decode(&mut reader, &[], &mut cursor), Some(value));
+        assert_eq!(cursor, 0);
     }
 }
