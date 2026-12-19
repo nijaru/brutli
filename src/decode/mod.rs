@@ -32,19 +32,7 @@ mod var_len_uint8;
 
 const RFC7932_MAX_WINDOW_BITS: u8 = 24;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum CoreStatus {
-    NeedInput,
-    NeedOutput,
-    Done,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct CoreProgress {
-    pub(crate) consumed: usize,
-    pub(crate) produced: usize,
-    pub(crate) status: CoreStatus,
-}
+pub(crate) use decoder::{ProcessResult as CoreProgress, ProcessStatus as CoreStatus};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CoreError {
@@ -61,8 +49,6 @@ pub(crate) enum CoreError {
 #[derive(Debug)]
 pub(crate) struct CoreDecoder {
     inner: decoder::Decoder,
-    max_window_bits: u8,
-    window_checked: bool,
 }
 
 impl Default for CoreDecoder {
@@ -74,9 +60,7 @@ impl Default for CoreDecoder {
 impl CoreDecoder {
     pub(crate) fn with_max_window_bits(max_window_bits: u8) -> Self {
         Self {
-            inner: decoder::Decoder::default(),
-            max_window_bits,
-            window_checked: false,
+            inner: decoder::Decoder::with_max_window_bits(max_window_bits),
         }
     }
 
@@ -85,54 +69,21 @@ impl CoreDecoder {
         input: &[u8],
         output: &mut [u8],
     ) -> Result<CoreProgress, CoreError> {
-        self.check_window_limit(input)?;
-
-        let result = self
-            .inner
+        self.inner
             .process(input, output)
             .map_err(|error| match error {
                 decoder::DecodeError::StreamHeader(_) => CoreError::InvalidStreamHeader,
                 decoder::DecodeError::MetaBlockHeader(_) => CoreError::InvalidMetaBlock,
                 decoder::DecodeError::Compressed(_) => CoreError::InvalidCompressedData,
                 decoder::DecodeError::NonZeroFinalPadding => CoreError::NonZeroPadding,
-            })?;
-
-        let status = match result.status {
-            decoder::ProcessStatus::NeedInput => CoreStatus::NeedInput,
-            decoder::ProcessStatus::NeedOutput => CoreStatus::NeedOutput,
-            decoder::ProcessStatus::Done => CoreStatus::Done,
-        };
-
-        Ok(CoreProgress {
-            consumed: result.consumed,
-            produced: result.produced,
-            status,
-        })
-    }
-
-    fn check_window_limit(&mut self, input: &[u8]) -> Result<(), CoreError> {
-        if self.window_checked || input.is_empty() {
-            return Ok(());
-        }
-
-        let mut header_decoder = stream_header::StreamHeaderDecoder::default();
-        let mut reader = bit_reader::BitReader::default();
-        let mut cursor = 0;
-        let header = header_decoder
-            .decode(&mut reader, input, &mut cursor)
-            .map_err(|_| CoreError::InvalidStreamHeader)?
-            .expect("a Brotli stream header fits within one input byte");
-        let window_bits = header.window_bits();
-
-        if window_bits > self.max_window_bits {
-            return Err(CoreError::WindowLimitExceeded {
-                window_bits,
-                max_window_bits: self.max_window_bits,
-            });
-        }
-
-        self.window_checked = true;
-        Ok(())
+                decoder::DecodeError::WindowLimitExceeded {
+                    window_bits,
+                    max_window_bits,
+                } => CoreError::WindowLimitExceeded {
+                    window_bits,
+                    max_window_bits,
+                },
+            })
     }
 }
 

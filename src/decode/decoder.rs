@@ -7,17 +7,17 @@ use super::metablock_header::{MetaBlockHeaderDecoder, MetaBlockHeaderError, Meta
 use super::stream_header::{StreamHeaderDecoder, StreamHeaderError};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum ProcessStatus {
+pub(crate) enum ProcessStatus {
     NeedInput,
     NeedOutput,
     Done,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct ProcessResult {
-    pub(super) consumed: usize,
-    pub(super) produced: usize,
-    pub(super) status: ProcessStatus,
+pub(crate) struct ProcessResult {
+    pub(crate) consumed: usize,
+    pub(crate) produced: usize,
+    pub(crate) status: ProcessStatus,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -26,6 +26,10 @@ pub(super) enum DecodeError {
     MetaBlockHeader(MetaBlockHeaderError),
     Compressed(CompressedMetaBlockError),
     NonZeroFinalPadding,
+    WindowLimitExceeded {
+        window_bits: u8,
+        max_window_bits: u8,
+    },
 }
 
 impl From<StreamHeaderError> for DecodeError {
@@ -46,24 +50,26 @@ impl From<CompressedMetaBlockError> for DecodeError {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(super) struct Decoder {
     reader: BitReader,
     stream_header: StreamHeaderDecoder,
     metablock_header: MetaBlockHeaderDecoder,
     phase: Phase,
-    window_bits: Option<u8>,
+    max_window_bits: u8,
     history: Option<History>,
     recent_distances: RecentDistances,
-    compressed: Option<CompressedMetaBlockDecoder>,
 }
 
+// Keep the active decoder inline: switching blocks must not allocate.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Default)]
 enum Phase {
     #[default]
     StreamHeader,
     MetaBlockHeader,
     Compressed {
+        decoder: CompressedMetaBlockDecoder,
         is_last: bool,
     },
     Uncompressed {
@@ -76,7 +82,25 @@ enum Phase {
     Done,
 }
 
+impl Default for Decoder {
+    fn default() -> Self {
+        Self::with_max_window_bits(super::RFC7932_MAX_WINDOW_BITS)
+    }
+}
+
 impl Decoder {
+    pub(super) fn with_max_window_bits(max_window_bits: u8) -> Self {
+        Self {
+            reader: BitReader::default(),
+            stream_header: StreamHeaderDecoder::default(),
+            metablock_header: MetaBlockHeaderDecoder::default(),
+            phase: Phase::default(),
+            max_window_bits,
+            history: None,
+            recent_distances: RecentDistances::default(),
+        }
+    }
+
     pub(super) fn process(
         &mut self,
         input: &[u8],
@@ -111,7 +135,12 @@ impl Decoder {
                     };
 
                     let window_bits = header.window_bits();
-                    self.window_bits = Some(window_bits);
+                    if window_bits > self.max_window_bits {
+                        return Err(DecodeError::WindowLimitExceeded {
+                            window_bits,
+                            max_window_bits: self.max_window_bits,
+                        });
+                    }
                     self.history = Some(History::new(window_bits));
                     self.phase = Phase::MetaBlockHeader;
                 }
@@ -129,12 +158,10 @@ impl Decoder {
 
                     self.phase = match header.kind {
                         MetaBlockKind::End => Phase::Done,
-                        MetaBlockKind::Compressed { length } => {
-                            self.compressed = Some(CompressedMetaBlockDecoder::new(length));
-                            Phase::Compressed {
-                                is_last: header.is_last,
-                            }
-                        }
+                        MetaBlockKind::Compressed { length } => Phase::Compressed {
+                            decoder: CompressedMetaBlockDecoder::new(length),
+                            is_last: header.is_last,
+                        },
                         MetaBlockKind::Uncompressed { length } => {
                             Phase::Uncompressed { remaining: length }
                         }
@@ -144,25 +171,24 @@ impl Decoder {
                         },
                     };
                 }
-                Phase::Compressed { is_last } => {
-                    let progress = self
-                        .compressed
-                        .as_mut()
-                        .expect("compressed decoder exists in compressed phase")
-                        .process(
-                            &mut self.reader,
-                            input,
-                            &mut input_cursor,
-                            Output {
-                                bytes: output,
-                                start: output_cursor,
-                                history: self
-                                    .history
-                                    .as_ref()
-                                    .expect("stream header initializes history"),
-                            },
-                            &mut self.recent_distances,
-                        )?;
+                Phase::Compressed {
+                    ref mut decoder,
+                    is_last,
+                } => {
+                    let progress = decoder.process(
+                        &mut self.reader,
+                        input,
+                        &mut input_cursor,
+                        Output {
+                            bytes: output,
+                            start: output_cursor,
+                            history: self
+                                .history
+                                .as_ref()
+                                .expect("stream header initializes history"),
+                        },
+                        &mut self.recent_distances,
+                    )?;
                     output_cursor += progress.produced;
 
                     match progress.status {
@@ -181,7 +207,6 @@ impl Decoder {
                             });
                         }
                         CompressedStatus::Done => {
-                            self.compressed = None;
                             if is_last {
                                 if !self.reader.align_to_byte_with_zero_fill() {
                                     return Err(DecodeError::NonZeroFinalPadding);
@@ -262,11 +287,6 @@ impl Decoder {
                 }
             }
         }
-    }
-
-    #[cfg(test)]
-    fn window_bits(&self) -> Option<u8> {
-        self.window_bits
     }
 
     #[cfg(test)]
@@ -385,6 +405,23 @@ mod tests {
     }
 
     #[test]
+    fn window_limit_is_checked_before_history_initialization() {
+        let mut decoder = Decoder::with_max_window_bits(15);
+        assert_eq!(
+            decoder.process(&[], &mut []).unwrap().status,
+            ProcessStatus::NeedInput
+        );
+        assert_eq!(
+            decoder.process(&empty_stream(), &mut []),
+            Err(super::DecodeError::WindowLimitExceeded {
+                window_bits: 16,
+                max_window_bits: 15,
+            })
+        );
+        assert!(decoder.history.is_none());
+    }
+
+    #[test]
     fn decodes_empty_stream() {
         let input = empty_stream();
         let mut decoder = Decoder::default();
@@ -395,7 +432,7 @@ mod tests {
         assert_eq!(result.status, ProcessStatus::Done);
         assert_eq!(result.consumed, input.len());
         assert_eq!(result.produced, 0);
-        assert_eq!(decoder.window_bits(), Some(16));
+        assert!(decoder.history.is_some());
         assert_eq!(decoder.history_previous_bytes(), Some((0, 0)));
     }
 
