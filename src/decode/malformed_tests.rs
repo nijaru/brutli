@@ -53,10 +53,48 @@ fn drive_bounded(input: &[u8]) {
 }
 
 #[test]
-fn every_reference_stream_truncation_is_handled_without_panicking() {
+fn every_reference_prefix_needs_input_until_eof() {
+    use std::io::{ErrorKind, Read};
+
     for stream in [REPETITIVE_STREAM, BINARY_PATTERN_STREAM] {
+        let expected = crate::decompress(stream, 1024).unwrap();
         for end in 0..stream.len() {
-            drive_bounded(&stream[..end]);
+            let prefix = &stream[..end];
+            let eof = DecodeError::UnexpectedEof;
+            assert_eq!(crate::decompress(prefix, expected.len()), Err(eof));
+
+            // Drain pending copies one byte at a time before declaring EOF.
+            let mut decoder = Decoder::with_output_limit(expected.len());
+            let mut remaining = prefix;
+            let mut byte = [0];
+            loop {
+                let offset = decoder.total_output();
+                let step = decoder.process(remaining, &mut byte).unwrap();
+                remaining = &remaining[step.consumed..];
+                assert_eq!(
+                    &byte[..step.produced],
+                    &expected[offset..offset + step.produced]
+                );
+                match step.status {
+                    Status::NeedOutput => assert_eq!(step.produced, 1),
+                    Status::NeedInput => break,
+                    Status::Done => panic!("stream completed at byte {end} of {}", stream.len()),
+                }
+            }
+            assert!(remaining.is_empty());
+            assert_eq!(decoder.finish(&mut byte), Err(eof));
+            assert_eq!(decoder.process(&stream[end..], &mut byte), Err(eof));
+
+            let mut reader = crate::DecoderReader::new(prefix);
+            let mut decoded = Vec::new();
+            let error = reader.read_to_end(&mut decoded).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::UnexpectedEof);
+            assert!(expected.starts_with(&decoded));
+            assert_eq!(reader.decoder().total_output(), decoded.len());
+            assert_eq!(
+                reader.read(&mut byte).unwrap_err().kind(),
+                ErrorKind::UnexpectedEof
+            );
         }
     }
 }

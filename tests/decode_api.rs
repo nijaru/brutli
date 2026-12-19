@@ -328,6 +328,26 @@ fn format_and_output_limit_errors_are_terminal() {
     for (mut decoder, input, error) in cases {
         assert_eq!(decoder.process(input, &mut [0; 128]), Err(error));
         assert_terminal_error(&mut decoder, input, error);
+
+        // Replay through buffered I/O, where errors must retain the typed cause
+        // even when the source delivers one byte at a time.
+        use std::io::{BufReader, ErrorKind, Read};
+        let limit = match error {
+            DecodeError::OutputLimitExceeded { limit } => limit,
+            _ => 128,
+        };
+        assert_eq!(decompress(input, limit), Err(error));
+        let mut reader = brutli::DecoderReader::with_decoder(
+            BufReader::with_capacity(1, input),
+            Decoder::with_output_limit(limit),
+        );
+        let mut decoded = Vec::new();
+        for _ in 0..2 {
+            let failure = reader.read_to_end(&mut decoded).unwrap_err();
+            assert_eq!(failure.kind(), ErrorKind::InvalidData);
+            assert_eq!(failure.downcast::<DecodeError>().unwrap(), error);
+            assert_eq!(reader.decoder().total_output(), decoded.len());
+        }
     }
 }
 
