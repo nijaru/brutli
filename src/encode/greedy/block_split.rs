@@ -2,7 +2,6 @@ use std::sync::OnceLock;
 
 use super::super::bit_writer::BitWriter;
 use super::super::prefix_code::{PrefixEncoding, write_var_len_u8};
-use super::estimate_entropy;
 
 const MAX_BLOCK_TYPES: usize = 256;
 const CODE_LENGTH_CODES: usize = 18;
@@ -729,6 +728,14 @@ fn bits_entropy(histogram: &[usize]) -> f64 {
 }
 
 fn bits_entropy_with_total(histogram: &[usize], total: usize) -> f64 {
+    entropy_with_total(histogram, total).max(total as f64)
+}
+
+pub(super) fn estimate_entropy(histogram: &[usize]) -> f64 {
+    entropy_with_total(histogram, histogram.iter().sum())
+}
+
+fn entropy_with_total(histogram: &[usize], total: usize) -> f64 {
     if total == 0 {
         return 0.0;
     }
@@ -740,7 +747,7 @@ fn bits_entropy_with_total(histogram: &[usize], total: usize) -> f64 {
             entropy += count as f64 * (total_log - fast_log2(count, table));
         }
     }
-    entropy.max(total as f64)
+    entropy
 }
 
 fn combined_bits_entropy(left: &[usize], right: &[usize]) -> f64 {
@@ -939,6 +946,37 @@ fn remap_cluster_histograms(
 
 type Clusters = (Vec<u8>, Vec<Vec<usize>>);
 
+/// Pairwise clustering prices each histogram against many others. Skip
+/// absent symbols in both rows without allocating a merged histogram.
+struct Occupied(Vec<u64>);
+
+impl Occupied {
+    fn new(histogram: &[usize]) -> Self {
+        let mut words = vec![0; histogram.len().div_ceil(64)];
+        for (i, &count) in histogram.iter().enumerate() {
+            words[i / 64] |= u64::from(count != 0) << (i % 64);
+        }
+        Self(words)
+    }
+
+    fn include(&mut self, other: &Self) {
+        for (dst, src) in self.0.iter_mut().zip(&other.0) {
+            *dst |= src;
+        }
+    }
+
+    /// First symbol present in either row at or after `index`.
+    fn next_in_union(&self, other: &Self, index: usize) -> Option<usize> {
+        let mut word = index / 64;
+        let mut mask = (self.0.get(word)? | other.0[word]) & (u64::MAX << (index % 64));
+        while mask == 0 {
+            word += 1;
+            mask = self.0.get(word)? | other.0[word];
+        }
+        Some(word * 64 + mask.trailing_zeros() as usize)
+    }
+}
+
 /// Agglomerative clustering modelled on upstream `BrotliClusterHistograms`:
 /// pre-cluster batches of 64 histograms, combine by population cost plus the
 /// context-map entropy reduction, then reassign every input histogram to its
@@ -975,6 +1013,7 @@ fn combines_cluster_histograms(histograms: &[Vec<usize>]) -> Option<Clusters> {
     }
     struct Group {
         hist: Vec<usize>,
+        occupied: Occupied,
         total: usize,
         cost: f64,
         size: usize,
@@ -989,7 +1028,12 @@ fn combines_cluster_histograms(histograms: &[Vec<usize>]) -> Option<Clusters> {
             } else if other.total == 0 {
                 self.cost
             } else {
-                merged_population_cost(&self.hist, &other.hist, self.total + other.total)
+                population_cost_by(
+                    self.hist.len(),
+                    self.total + other.total,
+                    |i| self.hist[i] + other.hist[i],
+                    Some((&self.occupied, &other.occupied)),
+                )
             }
         }
     }
@@ -1033,14 +1077,15 @@ fn combines_cluster_histograms(histograms: &[Vec<usize>]) -> Option<Clusters> {
             if !active[a] || !active[b] || version[a] != pair.va || version[b] != pair.vb {
                 continue;
             }
-            let merged = groups[a].merged_cost(&groups[b]);
-            let members = std::mem::take(&mut groups[b].members);
-            groups[a].members.extend(members);
-            groups[a].total += groups[b].total;
-            groups[a].cost = merged;
-            groups[a].size += groups[b].size;
-            let source = std::mem::take(&mut groups[b].hist);
-            for (dst, src) in groups[a].hist.iter_mut().zip(&source) {
+            let [left, right] = groups
+                .get_disjoint_mut([a, b])
+                .expect("distinct merge pair");
+            left.cost = left.merged_cost(right);
+            left.members.append(&mut right.members);
+            left.total += right.total;
+            left.size += right.size;
+            left.occupied.include(&right.occupied);
+            for (dst, src) in left.hist.iter_mut().zip(&right.hist) {
                 *dst += *src;
             }
             active[b] = false;
@@ -1087,6 +1132,7 @@ fn combines_cluster_histograms(histograms: &[Vec<usize>]) -> Option<Clusters> {
     for (id, row) in histograms.iter().enumerate() {
         groups.push(Group {
             hist: row.clone(),
+            occupied: Occupied::new(row),
             total: totals[id],
             cost: population_cost(row),
             size: 1,
@@ -1201,15 +1247,25 @@ pub(super) fn cluster(histograms: Vec<Vec<usize>>) -> Option<(Vec<u8>, Vec<Vec<u
 }
 
 fn population_cost(histogram: &[usize]) -> f64 {
-    population_cost_by(histogram.len(), histogram.iter().sum(), |i| histogram[i])
+    population_cost_by(
+        histogram.len(),
+        histogram.iter().sum(),
+        |i| histogram[i],
+        None,
+    )
 }
 
 fn merged_population_cost(left: &[usize], right: &[usize], total: usize) -> f64 {
     debug_assert_eq!(left.len(), right.len());
-    population_cost_by(left.len(), total, |i| left[i] + right[i])
+    population_cost_by(left.len(), total, |i| left[i] + right[i], None)
 }
 
-fn population_cost_by(len: usize, total: usize, frequency: impl Fn(usize) -> usize) -> f64 {
+fn population_cost_by(
+    len: usize,
+    total: usize,
+    frequency: impl Fn(usize) -> usize,
+    occupied: Option<(&Occupied, &Occupied)>,
+) -> f64 {
     const ONE: f64 = 12.0;
     const TWO: f64 = 20.0;
     const THREE: f64 = 28.0;
@@ -1240,15 +1296,20 @@ fn population_cost_by(len: usize, total: usize, frequency: impl Fn(usize) -> usi
             depth_histo[depth] += 1;
             index += 1;
         } else {
-            let mut reps = 1_usize;
+            let start = index;
             index += 1;
-            while index < len && frequency(index) == 0 {
-                reps += 1;
-                index += 1;
+            if let Some((a, b)) = occupied {
+                index = a.next_in_union(b, index).unwrap_or(len);
+            } else {
+                while index < len && frequency(index) == 0 {
+                    index += 1;
+                }
             }
+            // Trailing zeros cost nothing; interior runs affect tree pricing.
             if index == len {
                 break;
             }
+            let reps = index - start;
             if reps < 3 {
                 depth_histo[0] += reps;
             } else {
@@ -1287,6 +1348,38 @@ mod tests {
         move_to_front_transform, run_length_code_zeros, split_commands, split_contextual_literals,
         split_distances, split_literals,
     };
+
+    #[test]
+    fn sparse_merge_cost_matches_dense_pricing_after_each_union() {
+        for width in [64, 65, 256, 704] {
+            let mut left = vec![0; width];
+            let mut occupied = super::Occupied::new(&left);
+            for step in [257, 127, 64, 19, 5, 1] {
+                let mut right = vec![0; width];
+                for i in (step % width..width).step_by(step) {
+                    right[i] = i + 1;
+                }
+                if step % 2 == 0 {
+                    right[width - 1] += 1;
+                }
+                let other = super::Occupied::new(&right);
+                let total = left.iter().chain(&right).sum();
+                assert_eq!(
+                    super::population_cost_by(
+                        width,
+                        total,
+                        |i| left[i] + right[i],
+                        Some((&occupied, &other))
+                    ),
+                    super::merged_population_cost(&left, &right, total)
+                );
+                occupied.include(&other);
+                for (a, b) in left.iter_mut().zip(right) {
+                    *a += b;
+                }
+            }
+        }
+    }
 
     #[test]
     fn combined_clustering_inherits_zero_context_and_canonicalizes() {

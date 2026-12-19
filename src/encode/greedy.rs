@@ -4,7 +4,7 @@ mod refine;
 
 use block_split::{
     BlockCursor, BlockSplitEncoding, GreedyBlockSplitter, HqKind, SplitResult,
-    cluster_histograms_candidates, hq_split_symbols_variants, write_context_map,
+    cluster_histograms_candidates, estimate_entropy, hq_split_symbols_variants, write_context_map,
     write_trivial_context_map,
 };
 
@@ -1144,19 +1144,6 @@ fn should_use_complex_context(input: &[u8]) -> bool {
         .sum::<f64>()
         / total as f64;
     entropy_context <= 3.0 && entropy_one - entropy_context >= CONTEXT_SAVINGS_THRESHOLD
-}
-
-fn estimate_entropy(histogram: &[usize]) -> f64 {
-    let total = histogram.iter().sum::<usize>();
-    if total == 0 {
-        return 0.0;
-    }
-    let total_log = (total as f64).log2();
-    histogram
-        .iter()
-        .filter(|&&count| count != 0)
-        .map(|&count| count as f64 * (total_log - (count as f64).log2()))
-        .sum()
 }
 
 fn collect_literals(
