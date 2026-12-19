@@ -12,8 +12,7 @@ on:
       - "benches/google/**"
       - "benches/fixtures/**"
       - benches/encode.rs
-      - "src/decode/**"
-      - "src/encode/**"
+      - "src/**"
 
 env:
   ENCODER_BASELINE_REF: 5d2099a3a1aaa2437451d39d15c6cf1759e80d8f

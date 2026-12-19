@@ -26,7 +26,38 @@ static REAL_CSS: LazyLock<Vec<u8>> = LazyLock::new(|| fixtures::real::css().to_v
 static REAL_JSON: LazyLock<Vec<u8>> = LazyLock::new(|| fixtures::real::json().to_vec());
 static REAL_HTML: LazyLock<Vec<u8>> = LazyLock::new(|| fixtures::real::html().to_vec());
 
+// Run exactly one encoder in a fresh process for peak RSS measurements.
+// Write the stream to stdout so validation doesn't affect the high-water mark.
+fn encode_file(mut args: std::env::ArgsOs) {
+    use std::io::Write;
+
+    let encoder = args.next().expect("expected encoder");
+    let quality: u8 = args
+        .next()
+        .expect("expected quality")
+        .to_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(quality <= 11);
+    let path = args.next().expect("expected input file");
+    assert!(args.next().is_none());
+    let source = std::fs::read(path).unwrap();
+    let encoded = match encoder.to_str().unwrap() {
+        "brutli" => brutli::compress_with_quality(&source, quality).unwrap(),
+        "rust-brotli" => rust_brotli_compress(&source, quality),
+        #[cfg(feature = "current-google-reference")]
+        "google" => google::compress(&source, quality.into()),
+        _ => panic!("unknown or unavailable encoder: {encoder:?}"),
+    };
+    std::io::stdout().write_all(&encoded).unwrap();
+}
+
 fn main() {
+    let mut args = std::env::args_os();
+    if args.nth(1).as_deref() == Some(std::ffi::OsStr::new("--encode-file")) {
+        return encode_file(args);
+    }
     print_ratio("alice29", &ALICE);
     print_ratio("asyoulik", &AS_YOU_LIKE_IT);
     print_ratio("lcet10", &LCET10);

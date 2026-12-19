@@ -10,7 +10,8 @@ not a drop-in replacement for `rust-brotli`.
 
 ## Install
 
-The crate is not published. Depend on the Git repository (or a local path):
+Brutli requires Rust 1.98 or newer and `std`. The crate is not published.
+Depend on the Git repository (or a local path):
 
 ```toml
 [dependencies]
@@ -85,15 +86,16 @@ let compressed = compress_with_options(
 For streaming, `Encoder::process` consumes the full input slice and buffers
 encoded bytes that don't fit in the output slice. Use small input chunks and
 drain pending output with empty input on `NeedOutput` to limit buffering.
-Call `finish` until it returns `Done`. The encoder accepts qualities
+The first `finish` closes input, even if output is still queued. Keep calling
+`finish` until it returns `Done`. The encoder accepts qualities
 `0..=11` and window bits `10..=24`.
 
 Qualities 0 and 1 use independent match searches per fragment. Qualities
 2–9 use greedy parsing; qualities 6–9 widen the match search and
 recent-distance probes incrementally, trading memory and time for smaller
 output. Qualities 10 and 11 spend more time and memory searching for cheaper
-command sequences and adapting literal trees to the input. Quality 11 adds a
-wider second search.
+command sequences and adapting literal trees to the input. Quality 11 uses a wide search on the second
+pass and, for large non-text chunks, on the first pass too.
 
 `EncoderMode::Font` changes distance coding at quality 4 and above.
 `Text` and `Generic` currently use the same settings.
@@ -152,6 +154,24 @@ On Linux, `bash scripts/profile-decode.sh` uses `perf` and `jq`. Set
 `GOOGLE_BROTLI_BUILD` to the directory containing the static Google libraries
 to profile Alice at q5 and both BinAST slices and map data at q11 instead
 of synthetic inputs.
+
+### Peak encoder memory
+
+Run one encoder per process. The script requires Bash, `jq`, the `brotli`
+CLI and macOS or GNU `time`. Set `GOOGLE_BROTLI_BUILD` to include Google
+Brotli alongside Brutli and rust-brotli.
+
+```sh
+bash scripts/encoder-rss.sh 9 benches/fixtures/real/ShareTechMono-Regular.ttf
+GOOGLE_BROTLI_BUILD="$PWD/google-brotli/build" \
+  bash scripts/encoder-rss.sh 11 google-brotli/tests/testdata/bb.binast
+```
+
+The script uses generic mode and `WBITS=22`. It reports compressed bytes
+and validates each stream after measurement. Peak RSS includes input, output
+and process overhead, not just heap allocations. Compare maximum resident
+set size in bytes on macOS or KiB on Linux. Use Divan for throughput: the
+script also times file I/O and startup.
 
 ## License
 
