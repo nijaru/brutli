@@ -356,3 +356,57 @@ fn incremental_encoder_accepts_explicit_options() {
     );
     assert_eq!(decompress(&output, source.len()).unwrap(), source);
 }
+
+#[test]
+fn incremental_encoder_round_trips_literal_heavy_input() {
+    let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut source = vec![0_u8; 2704];
+    for chunk in source.as_chunks_mut::<8>().0 {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        chunk.copy_from_slice(&state.to_le_bytes());
+    }
+    // Plant a few distant matches so the parser emits commands while most
+    // input still remains literal.
+    for copy in 0..32 {
+        let from = 17 + copy * 5;
+        let to = 1500 + copy * 33;
+        let bytes: [u8; 8] = source[from..from + 8].try_into().unwrap();
+        source[to..to + 8].copy_from_slice(&bytes);
+    }
+
+    for quality in [10, 11] {
+        let options = brutli::EncoderOptions {
+            quality,
+            window_bits: 22,
+            mode: brutli::EncoderMode::Generic,
+        };
+        let encoded = brutli::compress_with_options(&source, options).unwrap();
+        let mut encoder = brutli::Encoder::with_options(options).unwrap();
+        let mut streamed = Vec::new();
+        let mut buffer = [0_u8; 64];
+        let mut consumed = 0_usize;
+        while consumed < source.len() {
+            let progress = encoder.process(&source[consumed..], &mut buffer);
+            consumed += progress.consumed;
+            streamed.extend_from_slice(&buffer[..progress.produced]);
+        }
+        loop {
+            let progress = encoder.finish(&mut buffer);
+            streamed.extend_from_slice(&buffer[..progress.produced]);
+            if matches!(progress.status, brutli::EncodeStatus::Done) {
+                break;
+            }
+        }
+        assert_eq!(streamed, encoded);
+        assert_eq!(decompress(&encoded, source.len()).unwrap(), source);
+        let mut decoded = vec![0; source.len() + 1];
+        let info = brotli_decompressor::brotli_decode(&encoded, &mut decoded);
+        assert!(matches!(
+            info.result,
+            brotli_decompressor::BrotliResult::ResultSuccess
+        ));
+        assert_eq!(&decoded[..info.decoded_size], source);
+    }
+}

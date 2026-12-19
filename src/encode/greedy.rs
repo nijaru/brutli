@@ -29,6 +29,10 @@ const CONTEXT_SAVINGS_THRESHOLD: f64 = 0.2;
 // Small inputs can reprice distinctly better with and without per-context
 // literal costs; evaluating both parses is cheap below this size.
 const DUAL_PARSE_LIMIT: usize = 96 * 1024;
+// Literal-only candidates help small, poorly compressible chunks where a
+// single insert with contextual literal trees beats match parsing.
+const LITERAL_ONLY_MIN_SIZE: usize = 512;
+const LITERAL_ONLY_MAX_SIZE: usize = 16 * 1024;
 
 const NO_LITERAL_CONTEXT_MAP: [u8; 64] = [0; 64];
 const SIMPLE_UTF8_CONTEXT_MAP: [u8; 64] = [
@@ -151,7 +155,8 @@ struct SplitEncoding {
 /// Builds the histograms, block splits, and prefix codes for the chunk
 /// `[chunk_start, input.len())` of the stream `input`. `commands` holds the
 /// parse results for that range; the pending literal run `[tail_start,
-/// input.len())` becomes the trailing insert-only command.
+/// input.len())` becomes the trailing insert-only command. An empty command
+/// slice builds a literal-only bundle covering `[tail_start, input.len())`.
 fn build_bundle(
     input: &[u8],
     chunk_start: usize,
@@ -159,10 +164,10 @@ fn build_bundle(
     commands: &[MatchCommand],
     tail_start: usize,
 ) -> Option<EncodingBundle> {
-    debug_assert!(!commands.is_empty());
     let chunk_end = input.len();
     debug_assert!(chunk_start < chunk_end);
     debug_assert!(chunk_start <= tail_start && tail_start <= chunk_end);
+    debug_assert!(!commands.is_empty() || tail_start < chunk_end);
 
     let single_tree = config.quality() < 4;
     let mut literal_context = if single_tree {
@@ -896,6 +901,48 @@ impl EncodingBundle {
         let mut distances = None;
         let dual_parse = config.quality() == 11 && small_input;
         let mut alternate_costs = None;
+        let chunk_length = input.len() - start;
+        let literal_count: usize = best.literal_frequencies.iter().sum();
+        let literal_only = if config.quality() >= 10
+            && (LITERAL_ONLY_MIN_SIZE..=LITERAL_ONLY_MAX_SIZE).contains(&chunk_length)
+            && literal_count * 2 >= chunk_length
+            && let Some(mut candidate) = build_bundle(input, start, config, &[], start)
+        {
+            let mut candidate_bits = size(&candidate);
+            let choose = |candidate: &mut Self, current: usize, (map, split)| {
+                let old_map = std::mem::replace(&mut candidate.literal_map, map);
+                let old_split = std::mem::replace(&mut candidate.splits.literal, split);
+                let trial = size(candidate);
+                if trial < current {
+                    return trial;
+                }
+                candidate.literal_map = old_map;
+                candidate.splits.literal = old_split;
+                current
+            };
+            if let Some(global) = candidate.global_literals(input) {
+                candidate_bits = choose(&mut candidate, candidate_bits, global);
+            }
+            if let Some(regional) = candidate.regional_literals(input) {
+                candidate_bits = choose(&mut candidate, candidate_bits, regional);
+            }
+            for (map, distance_map, splits) in candidate.high_quality_split_variants(input) {
+                let old_map = std::mem::replace(&mut candidate.literal_map, map);
+                let old_distance_map = std::mem::replace(&mut candidate.distance_map, distance_map);
+                let old_splits = std::mem::replace(&mut candidate.splits, splits);
+                let trial = size(&candidate);
+                if trial < candidate_bits {
+                    candidate_bits = trial;
+                } else {
+                    candidate.literal_map = old_map;
+                    candidate.distance_map = old_distance_map;
+                    candidate.splits = old_splits;
+                }
+            }
+            Some((candidate, candidate_bits))
+        } else {
+            None
+        };
         for &pass in passes {
             let (parse, ring) = optimal::parse(input, start, config, initial, &costs, pass);
             if parse.commands.is_empty() {
@@ -999,6 +1046,13 @@ impl EncodingBundle {
                     distances = Some(ring);
                 }
             }
+        }
+        if let Some((candidate, candidate_bits)) = literal_only
+            && candidate_bits < bits
+        {
+            best = candidate;
+            bits = candidate_bits;
+            distances = Some(initial);
         }
         for (map, distance_map, splits) in best.high_quality_split_variants(input) {
             let old_map = std::mem::replace(&mut best.literal_map, map);
@@ -1475,6 +1529,43 @@ mod tests {
             brotli_decompressor::BrotliResult::ResultSuccess
         ));
         assert_eq!(&decoded[..info.decoded_size], input);
+    }
+
+    #[test]
+    fn literal_only_bundle_round_trips() {
+        use super::build_bundle;
+        let source: Vec<u8> = (0..2048)
+            .map(|i| ((i * 73 + (i / 7) * 19 + (i / 31) * 41) & 0xff) as u8)
+            .collect();
+        let config =
+            EncoderConfig::new(DEFAULT_WINDOW_BITS, 11, crate::EncoderMode::Generic).unwrap();
+        let bundle = build_bundle(&source, 0, config, &[], 0).unwrap();
+        assert!(bundle.commands.is_empty());
+        assert!(bundle.tail_command.is_some());
+        let (bundle, _) = bundle.refine(
+            &source,
+            0,
+            super::RecentDistances::default().values(),
+            true,
+            super::window_header_bits(config.window_bits()),
+        );
+        let mut writer = super::BitWriter::default();
+        super::write_window_bits(&mut writer, config.window_bits());
+        bundle.write_best(
+            &mut writer,
+            &source,
+            true,
+            source.len(),
+            super::window_header_bits(config.window_bits()),
+        );
+        let encoded = writer.finish();
+        let mut decoded = vec![0; source.len() + 1];
+        let info = brotli_decompressor::brotli_decode(&encoded, &mut decoded);
+        assert!(matches!(
+            info.result,
+            brotli_decompressor::BrotliResult::ResultSuccess
+        ));
+        assert_eq!(&decoded[..info.decoded_size], source.as_slice());
     }
 
     #[test]
