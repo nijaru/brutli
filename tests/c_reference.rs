@@ -19,12 +19,14 @@ fn run_brotli(args: &[&str], input: &[u8]) -> Vec<u8> {
         .spawn()
         .expect("spawn brotli CLI");
 
-    {
+    // Drain stdout while feeding stdin: either pipe can fill on large files.
+    let output = std::thread::scope(|scope| {
         let mut stdin = child.stdin.take().expect("brotli stdin");
-        stdin.write_all(input).expect("write brotli CLI input");
-    }
-
-    let output = child.wait_with_output().expect("wait for brotli CLI");
+        let writer = scope.spawn(move || stdin.write_all(input));
+        let output = child.wait_with_output().expect("wait for brotli CLI");
+        writer.join().unwrap().expect("write brotli CLI input");
+        output
+    });
     assert!(
         output.status.success(),
         "brotli {args:?} failed: {}",
@@ -51,6 +53,10 @@ fn c_cli_reference_round_trips() {
             (0..=255_u8).cycle().take(16 * 1024).collect::<Vec<_>>(),
         ),
         ("empty", Vec::new()),
+        (
+            "html",
+            include_bytes!("../benches/fixtures/real/pg11-images.html").to_vec(),
+        ),
     ];
 
     for (name, source) in sources {

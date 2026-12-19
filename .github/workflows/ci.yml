@@ -22,8 +22,20 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
-      - name: Install reference brotli CLI
-        run: sudo apt-get update && sudo apt-get install -y brotli
+      - name: Check out Google Brotli CLI
+        uses: actions/checkout@v6
+        with:
+          repository: google/brotli
+          ref: db24a98aed38a16de78cc05ca15cdd8dc2a0d92d # v1.2.1
+          path: google-brotli
+          persist-credentials: false
+      - name: Build and verify reference CLI
+        run: |
+          cmake -S google-brotli -B google-brotli/build -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_SHARED_LIBS=OFF -DBROTLI_DISABLE_TESTS=ON
+          cmake --build google-brotli/build --target brotli --parallel
+          google-brotli/build/brotli --version
+          echo "$PWD/google-brotli/build" >> "$GITHUB_PATH"
       - name: Format
         run: cargo fmt --all -- --check
       - name: Clippy
