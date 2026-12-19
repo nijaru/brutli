@@ -1071,9 +1071,21 @@ impl EncodingBundle {
             && distance_symbols <= 36
     }
 
+    // Context maps can select multiple trees even with one block type.
+    fn has_split_candidate(&self) -> bool {
+        !self.literal_map.is_empty()
+            || !self.distance_map.is_empty()
+            || self.splits.literal.split.num_types() != 1
+            || self.splits.command.split.num_types() != 1
+            || self.splits.distance.split.num_types() != 1
+    }
+
     /// Exact body bit count chosen by `write_best` without serializing data.
     fn best_body_bits(&self, is_last: bool, length: usize, prefix_bits: usize) -> usize {
         let single_bits = self.single_body_bits(is_last, length);
+        if !self.has_split_candidate() {
+            return single_bits;
+        }
         let single_bytes = (prefix_bits + single_bits).div_ceil(8);
         if let Some(encoding) = self.prepare_split() {
             let mut writer = BitWriter::default();
@@ -1100,11 +1112,7 @@ impl EncodingBundle {
         length: usize,
         prefix_bits: usize,
     ) {
-        if self.literal_map.is_empty()
-            && self.splits.literal.split.num_types() == 1
-            && self.splits.command.split.num_types() == 1
-            && self.splits.distance.split.num_types() == 1
-        {
+        if !self.has_split_candidate() {
             self.write_single(writer, input, is_last, length);
             return;
         }
@@ -1646,13 +1654,27 @@ mod tests {
             config.search_depth(),
             config.max_lazy_delays(),
         );
-        let bundle = build_bundle(source, 0, config, &parse.commands, parse.tail_start).unwrap();
+        let mut bundle =
+            build_bundle(source, 0, config, &parse.commands, parse.tail_start).unwrap();
         let variants = bundle.high_quality_split_variants(source);
         assert!(
             variants
                 .iter()
                 .any(|(_, distance_map, _)| !distance_map.is_empty())
         );
+        for (literal_map, distance_map, splits) in variants {
+            bundle.literal_map = literal_map;
+            bundle.distance_map = distance_map;
+            bundle.splits = splits;
+            for prefix in 0..8 {
+                let mut writer = super::BitWriter::default();
+                bundle.write_best(&mut writer, source, true, source.len(), prefix);
+                assert_eq!(
+                    bundle.best_body_bits(true, source.len(), prefix),
+                    writer.bit_len()
+                );
+            }
+        }
         let encoded = try_compress(source, config).unwrap();
         let mut decoded = vec![0; source.len() + 1];
         let info = brotli_decompressor::brotli_decode(&encoded, &mut decoded);
