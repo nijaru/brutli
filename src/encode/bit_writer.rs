@@ -3,6 +3,7 @@ use super::prefix_code::SymbolCode;
 #[derive(Debug, Default)]
 pub(super) struct BitWriter {
     bytes: Vec<u8>,
+    drained: usize,
     pending: u64,
     used: u8,
 }
@@ -17,7 +18,7 @@ pub(super) struct Checkpoint {
 impl BitWriter {
     pub(super) fn checkpoint(&self) -> Checkpoint {
         Checkpoint {
-            bytes: self.bytes.len(),
+            bytes: self.bytes.len() - self.drained,
             pending: self.pending,
             used: self.used,
         }
@@ -28,7 +29,7 @@ impl BitWriter {
     }
 
     pub(super) fn rewind(&mut self, start: Checkpoint) {
-        self.bytes.truncate(start.bytes);
+        self.bytes.truncate(self.drained + start.bytes);
         self.pending = start.pending;
         self.used = start.used;
     }
@@ -172,7 +173,7 @@ impl BitWriter {
     }
 
     pub(super) fn bit_len(&self) -> usize {
-        self.bytes.len() * 8 + usize::from(self.used)
+        (self.bytes.len() - self.drained) * 8 + usize::from(self.used)
     }
 
     /// Copies completed bytes into `output`, retaining any that do not fit.
@@ -180,16 +181,27 @@ impl BitWriter {
     /// the stream can continue from them later.
     pub(super) fn drain_bytes(&mut self, output: &mut [u8]) -> usize {
         self.flush_complete_pending();
-        let count = output.len().min(self.bytes.len());
-        output[..count].copy_from_slice(&self.bytes[..count]);
-        self.bytes.drain(..count);
+        let queued = &self.bytes[self.drained..];
+        let count = output.len().min(queued.len());
+        output[..count].copy_from_slice(&queued[..count]);
+        self.drained += count;
+        // Move at most as many bytes as we have drained since the last
+        // compaction, even when the caller takes one byte at a time.
+        if self.drained >= self.bytes.len() - self.drained {
+            self.compact();
+        }
         count
     }
 
     /// Number of bytes immediately available to [`Self::drain_bytes`].
     pub(super) fn queued_bytes(&mut self) -> usize {
         self.flush_complete_pending();
-        self.bytes.len()
+        self.bytes.len() - self.drained
+    }
+
+    fn compact(&mut self) {
+        self.bytes.drain(..self.drained);
+        self.drained = 0;
     }
 
     fn flush_complete_pending(&mut self) {
@@ -221,6 +233,9 @@ impl BitWriter {
 
     pub(super) fn finish(mut self) -> Vec<u8> {
         self.align_to_byte();
+        if self.drained != 0 {
+            self.compact();
+        }
         self.bytes
     }
 
@@ -316,6 +331,23 @@ mod tests {
             expected.write_bits(0, 64);
             assert_eq!(writer.finish(), expected.finish());
         }
+    }
+
+    #[test]
+    fn partial_drain_preserves_checkpoint_offsets_and_finish_suffix() {
+        let mut writer = BitWriter::default();
+        writer.write_bytes(b"abcdef");
+        writer.write_bits(5, 3);
+        let mut first = [0; 2];
+        assert_eq!(writer.drain_bytes(&mut first), 2);
+        assert_eq!(&first, b"ab");
+        assert_eq!(writer.bit_len(), 35);
+        let mark = writer.checkpoint();
+        writer.write_bits(0xff, 8);
+        assert_eq!(writer.bits_since(&mark), 8);
+        writer.rewind(mark);
+        writer.write_bits(1, 5);
+        assert_eq!(writer.finish(), b"cdef\x0d");
     }
 
     #[test]
