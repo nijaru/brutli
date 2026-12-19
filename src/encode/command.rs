@@ -111,12 +111,17 @@ impl InsertEncoding {
     #[inline(always)]
     pub(super) fn command(self, copy_length_code: usize, use_last_distance: bool) -> (u16, u8) {
         let copy_code = COPY.encode_code(copy_length_code);
-        let index = (usize::from(use_last_distance) * COMMAND_CODE_COUNT + usize::from(self.code))
-            * COMMAND_CODE_COUNT
-            + copy_code;
-        let packed = COMMAND_TABLE[index];
+        let packed = packed_command(self.code, copy_code, use_last_distance);
         ((packed & 0xffff) as u16, (packed >> 16) as u8)
     }
+}
+
+#[inline(always)]
+fn packed_command(insert_code: u8, copy_code: usize, use_last_distance: bool) -> u32 {
+    let index = (usize::from(use_last_distance) * COMMAND_CODE_COUNT + usize::from(insert_code))
+        * COMMAND_CODE_COUNT
+        + copy_code;
+    COMMAND_TABLE[index]
 }
 
 impl ExplicitCommand {
@@ -132,7 +137,7 @@ impl ExplicitCommand {
     ) -> Self {
         let insert = INSERT.encode(insert_length);
         let copy = COPY.encode(copy_length_code);
-        let symbol = combine_length_codes(insert.code, copy.code, use_last_distance);
+        let symbol = packed_command(insert.code, usize::from(copy.code), use_last_distance) as u16;
         Self {
             symbol,
             insert_extra: insert.extra,

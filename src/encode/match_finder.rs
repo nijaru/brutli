@@ -25,9 +25,7 @@ const NO_POSITION: u32 = u32::MAX;
 pub(super) struct MatchCommand {
     pub(super) insert_start: u32,
     pub(super) insert_length: u32,
-    pub(super) copy_length: u32,
     pub(super) copy_length_code: u32,
-    pub(super) distance: u32,
     pub(super) distance_code: u32,
 }
 
@@ -225,9 +223,7 @@ impl MatchFinder {
                 commands.push(MatchCommand {
                     insert_start: insert_start as u32,
                     insert_length: insert_length as u32,
-                    copy_length: result.length as u32,
                     copy_length_code: result.length_code as u32,
-                    distance: result.distance as u32,
                     distance_code: distance_code as u32,
                 });
 
@@ -754,9 +750,8 @@ mod tests {
         );
         let first = parse.commands[0];
         assert_eq!(first.insert_length, 4);
-        assert_eq!(first.distance, 4);
         assert_eq!(first.distance_code, 0);
-        assert_eq!(first.copy_length, 8);
+        assert_eq!(first.copy_length_code, 8);
         assert_eq!(parse.tail_start, 12);
     }
 
@@ -773,9 +768,8 @@ mod tests {
         );
         let first = parse.commands[0];
         assert_eq!(first.insert_length, 0);
-        assert_eq!(first.copy_length, 4);
         assert_eq!(first.copy_length_code, 4);
-        assert!(first.distance > 0);
+        assert!(first.distance_code >= 16);
     }
 
     #[test]

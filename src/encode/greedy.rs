@@ -135,7 +135,9 @@ struct EncodingBundle {
     // Empty for one tree per distance block type; otherwise 4 tree IDs per type.
     distance_map: Vec<u8>,
     literal_mode: LiteralContextMode,
-    commands: Vec<EncodedMatch>,
+    // Retain the parse and derive wire fields when writing.
+    commands: Vec<MatchCommand>,
+    extra_bits: usize,
     tail_start: usize,
     tail_command: Option<InsertCommand>,
     distance_alphabet: u16,
@@ -172,7 +174,7 @@ fn build_bundle(
     input: &[u8],
     chunk_start: usize,
     config: EncoderConfig,
-    commands: &[MatchCommand],
+    commands: Vec<MatchCommand>,
     tail_start: usize,
 ) -> Option<EncodingBundle> {
     let chunk_end = input.len();
@@ -233,26 +235,27 @@ fn build_bundle(
     let mut literal_frequencies = vec![0_usize; usize::from(LITERAL_ALPHABET_SIZE)];
     let mut command_frequencies = vec![0_usize; usize::from(COMMAND_ALPHABET_SIZE)];
     let mut distance_frequencies = vec![0_usize; usize::from(distance_alphabet)];
-    let mut encoded = Vec::with_capacity(commands.len());
+    let mut extra_bits = 0;
 
     if single_tree {
-        for parsed in commands {
+        for parsed in &commands {
             let match_encoding = encode_match(parsed, direct_distance_codes, distance_postfix_bits);
             increment_frequency(
                 &mut command_frequencies,
                 usize::from(match_encoding.command.symbol),
             );
             if let Some(distance) = match_encoding.distance {
+                extra_bits += usize::from(distance.extra_bit_count());
                 distance_count += 1;
                 increment_frequency(&mut distance_frequencies, usize::from(distance.symbol));
             }
             let start = parsed.insert_start as usize;
             let end = start + parsed.insert_length as usize;
             add_literal_frequencies(&mut literal_frequencies, &input[start..end]);
-            encoded.push(match_encoding);
+            extra_bits += usize::from(match_encoding.command.extra_bit_count());
         }
     } else {
-        for parsed in commands {
+        for parsed in &commands {
             let match_encoding = encode_match(parsed, direct_distance_codes, distance_postfix_bits);
             increment_frequency(
                 &mut command_frequencies,
@@ -262,6 +265,7 @@ fn build_bundle(
                 splitter.add_symbol(usize::from(match_encoding.command.symbol));
             }
             if let Some(distance) = match_encoding.distance {
+                extra_bits += usize::from(distance.extra_bit_count());
                 increment_frequency(&mut distance_frequencies, usize::from(distance.symbol));
                 if let Some(splitter) = distance_splitter.as_mut() {
                     splitter.add_symbol(usize::from(distance.symbol));
@@ -281,7 +285,7 @@ fn build_bundle(
             } else {
                 add_literal_frequencies(&mut literal_frequencies, &input[start..end]);
             }
-            encoded.push(match_encoding);
+            extra_bits += usize::from(match_encoding.command.extra_bit_count());
         }
     }
 
@@ -289,6 +293,7 @@ fn build_bundle(
         None
     } else {
         let command = InsertCommand::for_length(tail_length);
+        extra_bits += usize::from(command.extra_bit_count());
         increment_frequency(&mut command_frequencies, usize::from(command.symbol));
         if let Some(splitter) = command_splitter.as_mut() {
             splitter.add_symbol(usize::from(command.symbol));
@@ -354,7 +359,8 @@ fn build_bundle(
         literal_map: literal_context.expand(splits.literal.histograms.len()),
         distance_map: Vec::new(),
         literal_mode: literal_context.mode,
-        commands: encoded,
+        commands,
+        extra_bits,
         tail_start,
         tail_command,
         distance_alphabet,
@@ -369,6 +375,14 @@ fn build_bundle(
 }
 
 impl EncodingBundle {
+    fn encoded_matches(&self) -> impl Iterator<Item = EncodedMatch> {
+        let direct = self.config.direct_distance_codes();
+        let postfix = self.config.distance_postfix_bits();
+        self.commands
+            .iter()
+            .map(move |parsed| encode_match(parsed, direct, postfix))
+    }
+
     /// Exact bit cost of the single-tree metablock: header, trees (measured by
     /// serializing them), and data (measured from the frequency tables).
     fn single_body_bits(&self, is_last: bool, length: usize) -> usize {
@@ -390,16 +404,7 @@ impl EncodingBundle {
         bits += self.literal_code.data_bits(&self.literal_frequencies);
         bits += self.command_code.data_bits(&self.command_frequencies);
         bits += self.distance_code.data_bits(&self.distance_frequencies);
-        for encoded in &self.commands {
-            bits += usize::from(encoded.command.extra_bit_count());
-            if let Some(distance) = encoded.distance {
-                bits += usize::from(distance.extra_bit_count());
-            }
-        }
-        if let Some(command) = self.tail_command {
-            bits += usize::from(command.extra_bit_count());
-        }
-        bits
+        bits + self.extra_bits
     }
 
     fn write_single(&self, writer: &mut BitWriter, input: &[u8], is_last: bool, length: usize) {
@@ -414,7 +419,7 @@ impl EncodingBundle {
         self.distance_code
             .write_tree(writer, self.distance_alphabet);
 
-        for encoded in &self.commands {
+        for encoded in self.encoded_matches() {
             let (extra, bits) = encoded.command.packed_extra();
             self.command_code
                 .write_symbol_extra(writer, encoded.command.symbol, extra, bits);
@@ -560,20 +565,10 @@ impl EncodingBundle {
             .iter()
             .map(|histogram| histogram.iter().sum::<usize>())
             .sum::<usize>();
-        let mut extras = 0_usize;
-        for encoded in &self.commands {
-            extras += usize::from(encoded.command.extra_bit_count());
-            if let Some(distance) = encoded.distance {
-                extras += usize::from(distance.extra_bit_count());
-            }
-        }
-        if let Some(command) = self.tail_command {
-            extras += usize::from(command.extra_bit_count());
-        }
         literal_symbol_bits
             + command_symbol_bits
             + distance_symbol_bits
-            + extras
+            + self.extra_bits
             + encoding.literal_split.switch_bits(literal_count)
             + encoding.command_split.switch_bits(command_count)
             + encoding.distance_split.switch_bits(distance_count)
@@ -583,7 +578,7 @@ impl EncodingBundle {
         let mut literal_cursor = encoding.literal_split.cursor();
         let mut command_cursor = encoding.command_split.cursor();
         let mut distance_cursor = encoding.distance_split.cursor();
-        for encoded in &self.commands {
+        for encoded in self.encoded_matches() {
             let command_tree = command_cursor.before_symbol(writer);
             let (extra, bits) = encoded.command.packed_extra();
             encoding.command_codes[command_tree].write_symbol_extra(
@@ -670,21 +665,17 @@ impl EncodingBundle {
             return Vec::new();
         }
         let optimize = self.config.quality() >= 4;
-        let command_symbols: Vec<u16> = self
-            .commands
-            .iter()
-            .map(|command| command.command.symbol)
-            .chain(self.tail_command.map(|command| command.symbol))
-            .collect();
-        let distance_entries: Vec<(u8, u16)> = self
-            .commands
-            .iter()
-            .filter_map(|command| {
-                command
-                    .distance
-                    .map(|distance| (command.distance_context, distance.symbol))
-            })
-            .collect();
+        let mut command_symbols = Vec::with_capacity(self.commands.len() + 1);
+        let mut distance_entries = Vec::new();
+        for encoded in self.encoded_matches() {
+            command_symbols.push(encoded.command.symbol);
+            if let Some(distance) = encoded.distance {
+                distance_entries.push((encoded.distance_context, distance.symbol));
+            }
+        }
+        if let Some(command) = self.tail_command {
+            command_symbols.push(command.symbol);
+        }
         let distance_symbols: Vec<u16> =
             distance_entries.iter().map(|&(_, symbol)| symbol).collect();
 
@@ -879,7 +870,7 @@ impl EncodingBundle {
         let literal_only = if config.quality() >= 10
             && (LITERAL_ONLY_MIN_SIZE..=LITERAL_ONLY_MAX_SIZE).contains(&chunk_length)
             && literal_count * 2 >= chunk_length
-            && let Some(mut candidate) = build_bundle(input, start, config, &[], start)
+            && let Some(mut candidate) = build_bundle(input, start, config, Vec::new(), start)
         {
             let mut candidate_bits = size(&candidate);
             let choose = |candidate: &mut Self, current: usize, (map, split)| {
@@ -922,11 +913,10 @@ impl EncodingBundle {
                 break;
             }
             let Some(mut candidate) =
-                build_bundle(input, start, config, &parse.commands, parse.tail_start)
+                build_bundle(input, start, config, parse.commands, parse.tail_start)
             else {
                 break;
             };
-            drop(parse);
             let mut candidate_bits = size(&candidate);
             let regional = candidate.regional_literals(input);
             let choose = |candidate: &mut Self, current: usize, (map, split)| {
@@ -993,9 +983,8 @@ impl EncodingBundle {
             );
             if !parse.commands.is_empty()
                 && let Some(mut candidate) =
-                    build_bundle(input, start, config, &parse.commands, parse.tail_start)
+                    build_bundle(input, start, config, parse.commands, parse.tail_start)
             {
-                drop(parse);
                 let mut candidate_bits = size(&candidate);
                 let regional = candidate.regional_literals(input);
                 let choose = |candidate: &mut Self, current: usize, (map, split)| {
@@ -1153,8 +1142,7 @@ pub(super) fn try_compress(input: &[u8], config: EncoderConfig) -> Option<Vec<u8
         return None;
     }
 
-    let bundle = build_bundle(input, 0, config, &parse.commands, parse.tail_start)?;
-    drop(parse);
+    let bundle = build_bundle(input, 0, config, parse.commands, parse.tail_start)?;
     let (bundle, _) = bundle.refine(
         input,
         0,
@@ -1215,11 +1203,10 @@ pub(super) fn emit_chunk(
             &window[..chunk_end],
             chunk_start,
             config,
-            &parse.commands,
+            parse.commands,
             parse.tail_start,
         )
     };
-    drop(parse);
     if let Some(bundle) = bundle {
         let (bundle, ring) = bundle.refine(&window[..chunk_end], chunk_start, snapshot, is_last, 0);
         let start = writer.checkpoint();
@@ -1552,13 +1539,11 @@ mod tests {
         let command = MatchCommand {
             insert_start: 0,
             insert_length: 6000,
-            copy_length: 100,
             copy_length_code: 100,
-            distance: 4,
             distance_code: 0,
         };
         let config = default_config();
-        let mut bundle = build_bundle(&input, 0, config, &[command], 6100).unwrap();
+        let mut bundle = build_bundle(&input, 0, config, vec![command], 6100).unwrap();
         (bundle.literal_map, bundle.splits.literal) = bundle.regional_literals(&input).unwrap();
         assert_eq!(bundle.literal_map.len(), 128);
         let mut writer = BitWriter::default();
@@ -1596,7 +1581,7 @@ mod tests {
             .collect();
         let config =
             EncoderConfig::new(DEFAULT_WINDOW_BITS, 11, crate::EncoderMode::Generic).unwrap();
-        let bundle = build_bundle(&source, 0, config, &[], 0).unwrap();
+        let bundle = build_bundle(&source, 0, config, Vec::new(), 0).unwrap();
         assert!(bundle.commands.is_empty());
         assert!(bundle.tail_command.is_some());
         let (bundle, _) = bundle.refine(
@@ -1630,9 +1615,7 @@ mod tests {
         let parsed = super::MatchCommand {
             insert_start: 0,
             insert_length: 0,
-            copy_length: 10,
             copy_length_code: 2,
-            distance: 4,
             distance_code: 0,
         };
         let encoded = super::encode_match(&parsed, 0, 0);
@@ -1654,8 +1637,7 @@ mod tests {
             config.search_depth(),
             config.max_lazy_delays(),
         );
-        let mut bundle =
-            build_bundle(source, 0, config, &parse.commands, parse.tail_start).unwrap();
+        let mut bundle = build_bundle(source, 0, config, parse.commands, parse.tail_start).unwrap();
         let variants = bundle.high_quality_split_variants(source);
         assert!(
             variants

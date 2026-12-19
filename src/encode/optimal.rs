@@ -455,21 +455,14 @@ impl Search<'_> {
             let length_code = node.length_code();
             let position = base + end - copy_length;
             let distance_code = node.distance_code();
-            let distance = if distance_code >= 16 {
-                (distance_code - 15) as usize
-            } else {
-                (node.recent[0] & RECENT_MASK) as usize
-            };
             result.commands.push(MatchCommand {
                 insert_start: insert_start as u32,
                 insert_length: (position - insert_start) as u32,
-                copy_length: copy_length as u32,
                 copy_length_code: if length_code == 0 {
                     copy_length as u32
                 } else {
                     length_code as u32
                 },
-                distance: distance as u32,
                 distance_code,
             });
             end = from;
@@ -777,8 +770,18 @@ mod tests {
         for cmd in &parse.commands {
             let insert_start = cmd.insert_start as usize;
             let insert_length = cmd.insert_length as usize;
-            let copy_length = cmd.copy_length as usize;
-            let distance = cmd.distance as usize;
+            // This fixture contains only backward references, so the wire
+            // copy length is also the number of bytes produced.
+            let copy_length = cmd.copy_length_code as usize;
+            let recent = cache.values();
+            let distance = match cmd.distance_code as usize {
+                code @ 0..=3 => recent[code],
+                code @ 4..=15 => {
+                    let delta = [-1, 1, -2, 2, -3, 3][(code - 4) % 6];
+                    recent[(code - 4) / 6].checked_add_signed(delta).unwrap()
+                }
+                code => code - 15,
+            };
             assert_eq!(insert_start, end);
             let pos = end + insert_length;
             let limit = pos.min(config.max_backward_distance());
