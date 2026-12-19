@@ -8,7 +8,11 @@ pub(super) struct BitReader {
     buffered: u32,
 }
 
-pub(super) const MAX_BULK_LITERALS: usize = 15;
+// Keep long insert runs in the command-local reader. The input budget below
+// reserves the worst-case prefix width for every literal, so larger values
+// also reserve more tail bytes for the slower staged fallback. 64 captures
+// the long-run wins on text and binary streams without hurting small streams.
+pub(super) const MAX_BULK_LITERALS: usize = 64;
 
 // One insert/copy code and two extras, literals, then distance and extra.
 // Before each refill, bytes advanced * 8 is less than bits consumed plus
