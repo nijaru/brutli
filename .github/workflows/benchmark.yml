@@ -76,7 +76,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
-      - name: Check out accepted encoder baseline
+      - name: Check out historical encoder baseline
         uses: actions/checkout@v6
         with:
           ref: ${{ env.ENCODER_BASELINE_REF }}
@@ -117,7 +117,7 @@ jobs:
             --features current-google-reference --bench encode --bench corpus --no-run
           cargo bench --features current-google-reference \
             --bench encode --bench corpus --no-run
-      - name: Accepted encoder baseline
+      - name: Historical encoder baseline
         env:
           RUSTFLAGS: >-
             -L native=${{ github.workspace }}/google-brotli/build
@@ -138,7 +138,7 @@ jobs:
         run: |
           cargo bench --features current-google-reference --bench encode -- \
             --sample-count 20 --sample-size 1
-      - name: Accepted real corpus baseline
+      - name: Historical corpus baseline
         working-directory: encoder-baseline
         env:
           RUSTFLAGS: >-

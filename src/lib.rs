@@ -253,9 +253,9 @@ impl Decoder {
 pub enum EncoderMode {
     /// General-purpose binary or mixed input.
     Generic,
-    /// Natural-language or UTF-8-heavy input.
+    /// Natural-language or UTF-8-heavy input. Currently identical to [`Self::Generic`].
     Text,
-    /// Font data, which uses Brotli's font distance parameters.
+    /// Font data. Selects font distance parameters at quality 4 and above.
     Font,
 }
 
@@ -418,8 +418,8 @@ pub fn compress_with_options(
 
 /// Encodes one complete RFC 7932 Brotli stream with a selected window size.
 ///
-/// `window_bits` must be in the RFC 7932 range `10..=24`. The window size is
-/// `(1 << window_bits) - 16` bytes. For incremental encoding, set
+/// `window_bits` must be in the RFC 7932 range `10..=24`. The maximum backward
+/// distance is `(1 << window_bits) - 16` bytes. For incremental encoding, set
 /// [`EncoderOptions::window_bits`] and use [`Encoder::with_options`].
 pub fn compress_with_window_bits(input: &[u8], window_bits: u8) -> Result<Vec<u8>, EncodeError> {
     compress_with_options(

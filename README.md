@@ -144,34 +144,29 @@ cargo bench --bench decode
 cargo bench --bench encode
 ```
 
-The default cases are synthetic. For real files, use the
-[benchmark workflow](.github/workflows/benchmark.yml). It resolves the latest
-stable Google Brotli release once, records reference revisions and links the
-C libraries with `current-google-reference`.
+These commands run synthetic cases. The [benchmark workflow](.github/workflows/benchmark.yml)
+also runs file benchmarks and links the latest stable Google Brotli release.
+It records reference revisions. Its encoder baseline is a fixed historical
+commit, **not** the previous revision. For a regression check, run the same
+harness on both revisions and compare matching cases.
 
 | Benchmark | What it measures |
 | --- | --- |
 | `encode` | Compressed size and throughput at qualities 1 and 5 |
-| `corpus` | File compression vs Google C and rust-brotli at qualities 5, 10 and 11 |
+| `corpus` | File compression at qualities 5, 10 and 11; Google C is optional |
 | `decode` | Direct buffers, 8 KiB output chunks and I/O adapters |
 
-The `corpus` benchmark and the real-file cases in `decode` need a Google
-Brotli checkout at `google-brotli/`. The latter also require
-`current-google-reference` and compare every decoder on the same streams from
-rust-brotli (`from_rust`) and Google Brotli (`from_google`) at qualities 5
-and 11 with `WBITS=22`. Fixture compression and validation run outside the
-timed loop.
+For local file benchmarks, check out Google Brotli at `google-brotli/` for
+the test data. `cargo bench --bench corpus` compares the Rust encoders.
+To include Google C or run file-based decoding, use the workflow's static
+link flags and `current-google-reference` feature. Each decoder receives
+the same streams from rust-brotli and Google Brotli at qualities 5 and 11
+with `WBITS=22`. Fixture compression and validation happen outside timing.
 
-Both file suites include map data, repeated compressed bytes, a 706-byte
-UTF-8 sample and a 256 KiB BinAST slice starting at 6 MiB (`binast_6m`).
-The `corpus` suite also adds deterministic HTML, CSS, JavaScript, JSON,
-font-like structured binary, incompressible random data and a small HTML
-sample alongside the reference text and binary fixtures. It also includes
-pinned real-world samples: Share Tech Mono (font), Bootstrap grid CSS, a Vega
-Datasets car JSON file, and the Project Gutenberg HTML edition of Alice.
-Provenance and licenses are in `benches/fixtures/real/README.md`. Report
-synthetic and real-world cases separately when comparing with older runs. The
-original BinAST prefix remains 256 KiB for encoding and 512 KiB for decoding.
+Report [real samples](benches/fixtures/real/README.md) separately from
+generated cases. The BinAST prefix differs between encoding (256 KiB) and
+decoding (512 KiB). Both suites use the same 256 KiB slice at 6 MiB
+(`binast_6m`). Neither slice exercises the large-file Q11 strategy.
 
 On Linux, `bash scripts/profile-decode.sh` uses `perf` and `jq`. Set
 `GOOGLE_BROTLI_BUILD` to the directory containing the static Google libraries

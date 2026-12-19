@@ -51,11 +51,10 @@ tree switches count literals, not source bytes: changing the parse moves those
 boundaries. The high-quality parser therefore uses global context prices and
 chooses regional trees after parsing.
 
-Q11 can reuse match discovery within one 256 KiB search horizon. The first
-pass records what the wider scan would find, not the first pass's chosen
-commands. Each later pass still evaluates its own recent distances and
-prices. If the wider scan could change which positions enter the tree, or
-packed matches exceed 4 MiB, discard the recording and search again.
+Q11 may [replay matches](src/encode/optimal/discovery.rs) across passes.
+Reuse only candidates a fresh wider search would find, never the chosen
+commands or their prices. Fall back to a fresh search if the passes could
+visit different positions or recording would exceed the memory budget.
 
 ## Dependencies and SIMD
 
@@ -79,19 +78,17 @@ corpora out of the package unless redistribution rights are clear.
 
 ### Release checks
 
-- Run CI with the reference CLI installed. Check the library on the minimum
-  supported Rust version and run the full suite on stable ARM64 and x86-64.
-  Include incremental and one-shot APIs, I/O adapters and terminal errors.
-  Run `cargo test --release --test stream_matrix -- --ignored` separately:
-  it checks every quality and window with rust-brotli streams and all three
-  Brutli encoder modes against an independent decoder.
-- Run the [fuzz workflow](.github/workflows/fuzz.yml) manually on the candidate.
-  Push runs skip Miri and the million-stream interoperability campaign.
-  To replay both fixed seeds locally, run
-  `cargo test --release --test valid_campaign -- --ignored --nocapture`.
-  This checks valid streams, not malformed input handling.
-  Replay known malformed and adversarial inputs and
-  investigate any crash, timeout or disagreement with an independent codec.
+- Check [CI](.github/workflows/ci.yml) on the candidate commit. It covers
+  the minimum Rust version, stable Linux tests with a pinned Google CLI,
+  and the full quality/window/mode matrix. Also verify stable ARM64 and
+  x86-64; one hosted runner doesn't cover both architectures.
+- Run the [fuzz workflow](.github/workflows/fuzz.yml) manually on that commit.
+  Pushes skip Miri and the million-stream interoperability campaign. Manual
+  runs include both but use the same short fuzz budgets as pushes. Only
+  scheduled runs use the longer budgets. A passing interoperability campaign
+  covers valid streams, not malformed input. Replay known malformed cases
+  separately and resolve crashes, timeouts or unexplained disagreements
+  before release.
 - Compare the candidate with the previous accepted revision using the
   [benchmark suites and RSS probe](README.md#benchmarks). Record revisions,
   compiler, CPU and settings. Include the full BinAST file for q11 memory:
