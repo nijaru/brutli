@@ -19,6 +19,26 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  miri:
+    if: github.event_name != 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri, rust-src
+      - name: Check decoder table and copy invariants
+        run: |
+          cargo miri test --lib -- \
+            bulk_command_budget_covers_maximum_widths_at_every_alignment \
+            full_table_covers_every_key_at_maximum_depth \
+            materialized_single_leaf_uses_no_input_bits \
+            resolved_literal_contexts_match_incremental_decoding \
+            uniform_literal_maps_take_the_single_tree_path \
+            fast_non_overlapping_copies_preserve_unwritten_bytes \
+            short_copy_matches_exact_copy_for_every_supported_length
+
   decode:
     runs-on: ubuntu-latest
     timeout-minutes: 10

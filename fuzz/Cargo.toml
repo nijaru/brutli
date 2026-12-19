@@ -9,6 +9,7 @@ cargo-fuzz = true
 
 [dependencies]
 brutli = { path = "..", features = ["fuzzing"] }
+brotli-decompressor = "6.4.2"
 libfuzzer-sys = "0.4"
 
 [[bin]]
