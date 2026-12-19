@@ -67,21 +67,36 @@ impl CoreDecoder {
         input: &[u8],
         output: &mut [u8],
     ) -> Result<crate::Progress, CoreError> {
+        self.inner.process(input, output).map_err(CoreError::from)
+    }
+
+    pub(crate) fn decode_all(
+        self,
+        input: &[u8],
+        output: &mut Vec<u8>,
+        limit: usize,
+    ) -> Result<crate::Progress, CoreError> {
         self.inner
-            .process(input, output)
-            .map_err(|error| match error {
-                decoder::DecodeError::StreamHeader(_) => CoreError::InvalidStreamHeader,
-                decoder::DecodeError::MetaBlockHeader(_) => CoreError::InvalidMetaBlock,
-                decoder::DecodeError::Compressed(_) => CoreError::InvalidCompressedData,
-                decoder::DecodeError::NonZeroFinalPadding => CoreError::NonZeroPadding,
-                decoder::DecodeError::WindowLimitExceeded {
-                    window_bits,
-                    max_window_bits,
-                } => CoreError::WindowLimitExceeded {
-                    window_bits,
-                    max_window_bits,
-                },
-            })
+            .decode_all(input, output, limit)
+            .map_err(CoreError::from)
+    }
+}
+
+impl From<decoder::DecodeError> for CoreError {
+    fn from(error: decoder::DecodeError) -> Self {
+        match error {
+            decoder::DecodeError::StreamHeader(_) => CoreError::InvalidStreamHeader,
+            decoder::DecodeError::MetaBlockHeader(_) => CoreError::InvalidMetaBlock,
+            decoder::DecodeError::Compressed(_) => CoreError::InvalidCompressedData,
+            decoder::DecodeError::NonZeroFinalPadding => CoreError::NonZeroPadding,
+            decoder::DecodeError::WindowLimitExceeded {
+                window_bits,
+                max_window_bits,
+            } => CoreError::WindowLimitExceeded {
+                window_bits,
+                max_window_bits,
+            },
+        }
     }
 }
 

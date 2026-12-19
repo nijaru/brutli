@@ -486,45 +486,23 @@ pub fn decompress(input: &[u8], max_output_size: usize) -> Result<Vec<u8>, Decod
 /// # Ok::<(), brutli::DecodeError>(())
 /// ```
 pub fn decompress_with_limits(input: &[u8], limits: DecoderLimits) -> Result<Vec<u8>, DecodeError> {
-    let mut decoder = Decoder::with_limits(limits);
-    let mut input_offset = 0;
+    let decoder = decode::CoreDecoder::with_max_window_bits(limits.max_window_bits);
     let mut output = Vec::new();
-    let mut finishing = false;
-
-    loop {
-        let mut buffer = [0_u8; 8192];
-        let progress = if finishing {
-            decoder.finish(&mut buffer)?
-        } else {
-            decoder.process(&input[input_offset..], &mut buffer)?
-        };
-
-        if !finishing {
-            input_offset = input_offset
-                .checked_add(progress.consumed)
-                .ok_or(DecodeError::OutputSizeOverflow)?;
-            if input_offset > input.len() {
-                return Err(DecodeError::InvalidCompressedData);
-            }
+    let progress = decoder
+        .decode_all(input, &mut output, limits.max_output_size)
+        .map_err(map_core_error)?;
+    match progress.status {
+        Status::NeedInput if progress.consumed != input.len() => {
+            Err(DecodeError::InvalidCompressedData)
         }
-        output.extend_from_slice(&buffer[..progress.produced]);
-
-        match progress.status {
-            Status::NeedOutput => {}
-            Status::NeedInput => {
-                if input_offset != input.len() {
-                    return Err(DecodeError::InvalidCompressedData);
-                }
-                finishing = true;
-            }
-            Status::Done => {
-                let remaining = input.len() - input_offset;
-                if remaining != 0 {
-                    return Err(DecodeError::TrailingData { remaining });
-                }
-                return Ok(output);
-            }
-        }
+        Status::NeedInput => Err(DecodeError::UnexpectedEof),
+        Status::NeedOutput => Err(DecodeError::OutputLimitExceeded {
+            limit: limits.max_output_size,
+        }),
+        Status::Done if progress.consumed != input.len() => Err(DecodeError::TrailingData {
+            remaining: input.len() - progress.consumed,
+        }),
+        Status::Done => Ok(output),
     }
 }
 

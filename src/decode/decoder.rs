@@ -94,16 +94,50 @@ impl Decoder {
         input: &[u8],
         output: &mut [u8],
     ) -> Result<Progress, DecodeError> {
-        let result = self.run(input, output)?;
+        let result = self.run(input, output, 0, |_, _, _| {})?;
         if let Some(history) = &mut self.history {
             history.commit(&output[..result.produced], result.status == Status::Done);
         }
         Ok(result)
     }
 
-    fn run(&mut self, input: &[u8], output: &mut [u8]) -> Result<Progress, DecodeError> {
+    pub(super) fn decode_all(
+        mut self,
+        input: &[u8],
+        output: &mut Vec<u8>,
+        limit: usize,
+    ) -> Result<Progress, DecodeError> {
+        // The prefix stays available for back-references, so no ring commit
+        // is needed. Bound speculative growth even for a large declared block.
+        const STEP: usize = 128 * 1024;
+        let grow = |out: &mut Vec<u8>, start: usize, length: usize| {
+            let end = start.saturating_add(length.min(STEP)).min(limit);
+            if end > out.len() {
+                out.resize(end, 0);
+            }
+        };
+        let mut consumed = 0;
+        let mut produced = 0;
+        loop {
+            let result = self.run(&input[consumed..], output, produced, grow)?;
+            consumed += result.consumed;
+            produced = result.produced;
+            if result.status != Status::NeedOutput || produced == limit {
+                output.truncate(produced);
+                return Ok(Progress { consumed, ..result });
+            }
+            grow(output, produced, STEP);
+        }
+    }
+
+    fn run<B: AsMut<[u8]> + ?Sized>(
+        &mut self,
+        input: &[u8],
+        output: &mut B,
+        mut output_cursor: usize,
+        prepare: impl Fn(&mut B, usize, usize),
+    ) -> Result<Progress, DecodeError> {
         let mut input_cursor = 0;
-        let mut output_cursor = 0;
 
         loop {
             match self.phase {
@@ -141,6 +175,11 @@ impl Decoder {
                         });
                     };
 
+                    if let MetaBlockKind::Compressed { length }
+                    | MetaBlockKind::Uncompressed { length } = header.kind
+                    {
+                        prepare(output, output_cursor, length);
+                    }
                     self.phase = match header.kind {
                         MetaBlockKind::End => Phase::Done,
                         MetaBlockKind::Compressed { length } => Phase::Compressed {
@@ -165,7 +204,7 @@ impl Decoder {
                         input,
                         &mut input_cursor,
                         Output {
-                            bytes: output,
+                            bytes: output.as_mut(),
                             start: output_cursor,
                             history: self
                                 .history
@@ -204,6 +243,7 @@ impl Decoder {
                     }
                 }
                 Phase::Uncompressed { remaining } => {
+                    let output = output.as_mut();
                     if remaining == 0 {
                         self.phase = Phase::MetaBlockHeader;
                         continue;

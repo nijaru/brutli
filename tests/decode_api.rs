@@ -151,6 +151,36 @@ fn one_shot_decode_is_strict_and_bounded() {
 }
 
 #[test]
+fn one_shot_keeps_backreferences_across_output_growth() {
+    use std::io::Read;
+
+    // Repeat a non-power-of-two period across several growth boundaries.
+    let source: Vec<_> = (0..8191_u32)
+        .map(|i| i.wrapping_mul(2654435761).rotate_left(i % 32) as u8)
+        .cycle()
+        .take(400_003)
+        .collect();
+    let mut wire = Vec::new();
+    brotli::CompressorReader::new(source.as_slice(), 4096, 5, 22)
+        .read_to_end(&mut wire)
+        .unwrap();
+    assert!(wire.len() < source.len() / 10);
+    assert_eq!(decompress(&wire, usize::MAX).unwrap(), source);
+    assert_eq!(decompress(&wire, source.len()).unwrap(), source);
+    for limit in [131_071, 131_072, 131_073, source.len() - 1] {
+        assert_eq!(
+            decompress(&wire, limit),
+            Err(DecodeError::OutputLimitExceeded { limit })
+        );
+    }
+    wire.push(0);
+    assert_eq!(
+        decompress(&wire, source.len()),
+        Err(DecodeError::TrailingData { remaining: 1 })
+    );
+}
+
+#[test]
 fn one_shot_and_streaming_share_resource_limits() {
     use brutli::{DecoderLimits, decompress_with_limits};
 
