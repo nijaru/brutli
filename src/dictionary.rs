@@ -204,32 +204,67 @@ pub(crate) fn transform_into(
 }
 
 // Prefix, word, suffix and transformed output copies are at most 37 bytes.
-// Fixed-width overlapping copies avoid libc memmove calls for every word.
+// Fixed-width overlapping loads and stores copy exact spans without slice
+// bounds checks or libc memmove calls.
 #[inline(always)]
 pub(crate) fn copy_short(dst: &mut [u8], src: &[u8]) {
     let len = src.len();
     debug_assert!(len <= 64 && dst.len() >= len);
-    if len >= 16 {
-        dst[..16].copy_from_slice(&src[..16]);
-        dst[len - 16..len].copy_from_slice(&src[len - 16..len]);
-        if len > 32 {
-            dst[16..32].copy_from_slice(&src[16..32]);
-            if len > 48 {
-                dst[32..48].copy_from_slice(&src[32..48]);
-            }
-        }
-    } else if len >= 8 {
-        dst[..8].copy_from_slice(&src[..8]);
-        dst[len - 8..len].copy_from_slice(&src[len - 8..len]);
-    } else if len >= 4 {
-        dst[..4].copy_from_slice(&src[..4]);
-        dst[len - 4..len].copy_from_slice(&src[len - 4..len]);
-    } else if len >= 2 {
-        dst[..2].copy_from_slice(&src[..2]);
-        dst[len - 2..len].copy_from_slice(&src[len - 2..len]);
-    } else if len == 1 {
-        dst[0] = src[0];
+    if len == 0 {
+        return;
     }
+    // SAFETY: `dst` and `src` both have at least `len` bytes and do not
+    // overlap. Every access covers two bytes through 16-byte blocks whose
+    // head/tail positions remain inside `0..len`.
+    unsafe {
+        let dst = dst.as_mut_ptr();
+        let src = src.as_ptr();
+        if len >= 16 {
+            copy16(dst, src);
+            copy16(dst.add(len - 16), src.add(len - 16));
+            if len > 32 {
+                copy16(dst.add(16), src.add(16));
+                if len > 48 {
+                    copy16(dst.add(32), src.add(32));
+                }
+            }
+        } else if len >= 8 {
+            copy8(dst, src);
+            copy8(dst.add(len - 8), src.add(len - 8));
+        } else if len >= 4 {
+            copy4(dst, src);
+            copy4(dst.add(len - 4), src.add(len - 4));
+        } else if len >= 2 {
+            copy2(dst, src);
+            copy2(dst.add(len - 2), src.add(len - 2));
+        } else {
+            *dst = *src;
+        }
+    }
+}
+
+#[inline(always)]
+unsafe fn copy16(dst: *mut u8, src: *const u8) {
+    let value = unsafe { src.cast::<u128>().read_unaligned() };
+    unsafe { dst.cast::<u128>().write_unaligned(value) };
+}
+
+#[inline(always)]
+unsafe fn copy8(dst: *mut u8, src: *const u8) {
+    let value = unsafe { src.cast::<u64>().read_unaligned() };
+    unsafe { dst.cast::<u64>().write_unaligned(value) };
+}
+
+#[inline(always)]
+unsafe fn copy4(dst: *mut u8, src: *const u8) {
+    let value = unsafe { src.cast::<u32>().read_unaligned() };
+    unsafe { dst.cast::<u32>().write_unaligned(value) };
+}
+
+#[inline(always)]
+unsafe fn copy2(dst: *mut u8, src: *const u8) {
+    let value = unsafe { src.cast::<u16>().read_unaligned() };
+    unsafe { dst.cast::<u16>().write_unaligned(value) };
 }
 
 fn uppercase_at(word: &mut [u8], offset: usize) -> usize {
