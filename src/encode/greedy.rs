@@ -51,6 +51,7 @@ struct EncodedMatch {
     insert_length: u32,
     command: ExplicitCommand,
     distance: Option<DistanceCode>,
+    distance_context: u8,
 }
 
 #[inline(always)]
@@ -76,6 +77,12 @@ fn encode_match(
         insert_length: parsed.insert_length,
         command,
         distance,
+        distance_context: match parsed.copy_length_code {
+            2 => 0,
+            3 => 1,
+            4 => 2,
+            _ => 3,
+        },
     }
 }
 
@@ -103,6 +110,7 @@ struct LiteralContextPlan {
     mode: LiteralContextMode,
 }
 
+#[derive(Clone)]
 struct GreedySplits {
     literal: SplitResult,
     command: SplitResult,
@@ -115,6 +123,8 @@ struct EncodingBundle {
     config: EncoderConfig,
     // Empty for one tree per block type; otherwise 64 tree IDs per type.
     literal_map: Vec<u8>,
+    // Empty for one tree per distance block type; otherwise 4 tree IDs per type.
+    distance_map: Vec<u8>,
     literal_mode: LiteralContextMode,
     commands: Vec<EncodedMatch>,
     tail_start: usize,
@@ -326,6 +336,7 @@ fn build_bundle(
     Some(EncodingBundle {
         config,
         literal_map: literal_context.expand(splits.literal.histograms.len()),
+        distance_map: Vec::new(),
         literal_mode: literal_context.mode,
         commands: encoded,
         tail_start,
@@ -476,7 +487,11 @@ impl EncodingBundle {
         } else {
             write_context_map(writer, &self.literal_map, encoding.literal_codes.len())?;
         }
-        write_trivial_context_map(writer, encoding.distance_codes.len(), 2)?;
+        if self.distance_map.is_empty() {
+            write_trivial_context_map(writer, encoding.distance_codes.len(), 2)?;
+        } else {
+            write_context_map(writer, &self.distance_map, encoding.distance_codes.len())?;
+        }
 
         for code in &encoding.literal_codes {
             code.write_tree(writer, LITERAL_ALPHABET_SIZE);
@@ -574,7 +589,14 @@ impl EncodingBundle {
                 },
             );
             if let Some(distance) = encoded.distance {
-                let distance_tree = distance_cursor.before_symbol(writer);
+                let block_type = distance_cursor.before_symbol(writer);
+                let distance_tree = if self.distance_map.is_empty() {
+                    block_type
+                } else {
+                    usize::from(
+                        self.distance_map[block_type * 4 + usize::from(encoded.distance_context)],
+                    )
+                };
                 let (extra, bits) = distance.packed_extra();
                 encoding.distance_codes[distance_tree].write_symbol_extra(
                     writer,
@@ -625,100 +647,192 @@ impl EncodingBundle {
 
     /// Build iterative high-quality block splits for every category. Evaluated
     /// once against the winning parse so the refinement passes stay cheap.
-    fn high_quality_split_variants(&self, input: &[u8]) -> Vec<(Vec<u8>, GreedySplits)> {
+    fn high_quality_split_variants(&self, input: &[u8]) -> Vec<(Vec<u8>, Vec<u8>, GreedySplits)> {
         if self.config.quality() < 10 {
             return Vec::new();
         }
+        let optimize = self.config.quality() >= 4;
         let command_symbols: Vec<u16> = self
             .commands
             .iter()
             .map(|command| command.command.symbol)
             .chain(self.tail_command.map(|command| command.symbol))
             .collect();
-        let distance_symbols: Vec<u16> = self
+        let distance_entries: Vec<(u8, u16)> = self
             .commands
             .iter()
-            .filter_map(|command| command.distance.map(|distance| distance.symbol))
+            .filter_map(|command| {
+                command
+                    .distance
+                    .map(|distance| (command.distance_context, distance.symbol))
+            })
             .collect();
+        let distance_symbols: Vec<u16> =
+            distance_entries.iter().map(|&(_, symbol)| symbol).collect();
+        let build_distance = |split: &SplitResult| -> (Vec<u8>, SplitResult) {
+            let trivial = (
+                Vec::new(),
+                SplitResult {
+                    split: split.split.clone(),
+                    histograms: split.histograms.clone(),
+                },
+            );
+            if distance_entries.is_empty() {
+                return trivial;
+            }
+            let Some(trivial_bits) =
+                distance_model_bits(&trivial.0, &trivial.1, self.distance_alphabet, optimize)
+            else {
+                return trivial;
+            };
+            let mut histograms =
+                vec![vec![0; usize::from(self.distance_alphabet)]; split.split.num_types() * 4];
+            for (&(context, symbol), block) in
+                distance_entries.iter().zip(split.split.symbol_types())
+            {
+                histograms[block * 4 + usize::from(context)][usize::from(symbol)] += 1;
+            }
+            let ((map, groups), alternate) = cluster_histograms_variants(histograms);
+            let mut best = trivial;
+            let mut best_bits = trivial_bits;
+            let mut consider = |map: Vec<u8>, groups: Vec<Vec<usize>>| {
+                let result = SplitResult {
+                    split: split.split.clone(),
+                    histograms: groups,
+                };
+                if let Some(bits) =
+                    distance_model_bits(&map, &result, self.distance_alphabet, optimize)
+                    && bits < best_bits
+                {
+                    best = (map, result);
+                    best_bits = bits;
+                }
+            };
+            consider(map, groups);
+            if let Some((map, groups)) = alternate {
+                consider(map, groups);
+            }
+            best
+        };
         let (command, command_alternate) = hq_split_symbols_variants(
             &command_symbols,
             usize::from(COMMAND_ALPHABET_SIZE),
             self.config.quality(),
             HqKind::Command,
         );
-        let (distance, distance_alternate) = hq_split_symbols_variants(
+        let (distance_hq, distance_hq_alternate) = hq_split_symbols_variants(
             &distance_symbols,
             usize::from(self.distance_alphabet),
             self.config.quality(),
             HqKind::Distance,
         );
+        let cur_distance = build_distance(&self.splits.distance);
+        let hq_distance = build_distance(&distance_hq);
+        let hq_distance_alt = distance_hq_alternate.as_ref().map(&build_distance);
+
         let literal_count = self.literal_frequencies.iter().sum::<usize>();
-        let (map, literal, literal_alternate) = if literal_count == 0 {
-            (self.literal_map.clone(), self.splits.literal.clone(), None)
+        let build_literal = |split: block_split::BlockSplit| {
+            let mut histograms = vec![vec![0; 256]; split.num_types() * 64];
+            for (position, block) in self
+                .literal_positions(input.len())
+                .zip(split.symbol_types())
+            {
+                let context = super::literal_context_id(input, position, self.literal_mode);
+                histograms[block * 64 + context][usize::from(input[position])] += 1;
+            }
+            let ((map, groups), alternate) = cluster_histograms_variants(histograms);
+            let primary = (
+                map,
+                SplitResult {
+                    split: split.clone(),
+                    histograms: groups,
+                },
+            );
+            let alternate = alternate.map(|(map, groups)| {
+                (
+                    map,
+                    SplitResult {
+                        split,
+                        histograms: groups,
+                    },
+                )
+            });
+            (primary, alternate)
+        };
+        let (cur_literal, cur_literal_alt) = if literal_count == 0 {
+            (
+                (self.literal_map.clone(), self.splits.literal.clone()),
+                None,
+            )
+        } else {
+            build_literal(self.splits.literal.split.clone())
+        };
+        let (hq_literal, hq_literal_alt) = if literal_count == 0 {
+            (
+                (self.literal_map.clone(), self.splits.literal.clone()),
+                None,
+            )
         } else {
             let data: Vec<u8> = self
                 .literal_positions(input.len())
                 .map(|position| input[position])
                 .collect();
-            let build_literal = |split: block_split::BlockSplit| {
-                let mut histograms = vec![vec![0; 256]; split.num_types() * 64];
-                for (position, block) in self
-                    .literal_positions(input.len())
-                    .zip(split.symbol_types())
-                {
-                    let context = super::literal_context_id(input, position, self.literal_mode);
-                    histograms[block * 64 + context][usize::from(input[position])] += 1;
-                }
-                let ((map, groups), alternate) = cluster_histograms_variants(histograms);
-                let primary = (
-                    map,
-                    SplitResult {
-                        split: split.clone(),
-                        histograms: groups,
-                    },
-                );
-                let alternate = alternate.map(|(map, groups)| {
-                    (
-                        map,
-                        SplitResult {
-                            split,
-                            histograms: groups,
-                        },
-                    )
-                });
-                (primary, alternate)
-            };
             let (literal_split, literal_split_alternate) =
                 hq_split_symbols_variants(&data, 256, self.config.quality(), HqKind::Literal);
-            let ((map, literal), context_alternate) = build_literal(literal_split.split);
+            let (primary, context_alt) = build_literal(literal_split.split);
             let alternate = if let Some(alt_split) = literal_split_alternate {
                 let (alt_primary, alt_context) = build_literal(alt_split.split);
                 Some(alt_context.unwrap_or(alt_primary))
             } else {
-                context_alternate
+                context_alt
             };
-            (map, literal, alternate)
+            (primary, alternate)
         };
-        let has_alternate = literal_alternate.is_some()
-            || command_alternate.is_some()
-            || distance_alternate.is_some();
-        let mut variants = Vec::with_capacity(1 + usize::from(has_alternate));
+
+        let mut variants = Vec::new();
         variants.push((
-            map.clone(),
+            cur_literal.0.clone(),
+            cur_distance.0.clone(),
             GreedySplits {
-                literal: literal.clone(),
-                command: command.clone(),
-                distance: distance.clone(),
+                literal: cur_literal.1.clone(),
+                command: self.splits.command.clone(),
+                distance: cur_distance.1.clone(),
             },
         ));
-        if has_alternate {
-            let (alternate_map, alternate_literal) = literal_alternate.unwrap_or((map, literal));
+        if let Some((map, split)) = &cur_literal_alt {
             variants.push((
-                alternate_map,
+                map.clone(),
+                cur_distance.0.clone(),
                 GreedySplits {
-                    literal: alternate_literal,
+                    literal: split.clone(),
+                    command: self.splits.command.clone(),
+                    distance: cur_distance.1.clone(),
+                },
+            ));
+        }
+        variants.push((
+            hq_literal.0.clone(),
+            hq_distance.0.clone(),
+            GreedySplits {
+                literal: hq_literal.1.clone(),
+                command: command.clone(),
+                distance: hq_distance.1.clone(),
+            },
+        ));
+        let has_hq_alt =
+            command_alternate.is_some() || hq_literal_alt.is_some() || hq_distance_alt.is_some();
+        if has_hq_alt {
+            let (literal_map, literal_split) =
+                hq_literal_alt.unwrap_or_else(|| (hq_literal.0.clone(), hq_literal.1.clone()));
+            let (distance_map, distance_split) =
+                hq_distance_alt.unwrap_or_else(|| (hq_distance.0.clone(), hq_distance.1.clone()));
+            variants.push((
+                literal_map,
+                distance_map,
+                GreedySplits {
+                    literal: literal_split,
                     command: command_alternate.unwrap_or(command),
-                    distance: distance_alternate.unwrap_or(distance),
+                    distance: distance_split,
                 },
             ));
         }
@@ -886,14 +1000,16 @@ impl EncodingBundle {
                 }
             }
         }
-        for (map, splits) in best.high_quality_split_variants(input) {
+        for (map, distance_map, splits) in best.high_quality_split_variants(input) {
             let old_map = std::mem::replace(&mut best.literal_map, map);
+            let old_distance_map = std::mem::replace(&mut best.distance_map, distance_map);
             let old_splits = std::mem::replace(&mut best.splits, splits);
             let trial = size(&best);
             if trial < bits {
                 bits = trial;
             } else {
                 best.literal_map = old_map;
+                best.distance_map = old_distance_map;
                 best.splits = old_splits;
             }
         }
@@ -1234,6 +1350,29 @@ impl LiteralContextPlan {
     }
 }
 
+fn distance_model_bits(
+    map: &[u8],
+    result: &SplitResult,
+    alphabet_size: u16,
+    optimize: bool,
+) -> Option<usize> {
+    let codes = prefix_codes(&result.histograms, alphabet_size, optimize)?;
+    let mut writer = BitWriter::default();
+    if map.is_empty() {
+        write_trivial_context_map(&mut writer, codes.len(), 2)?;
+    } else {
+        write_context_map(&mut writer, map, codes.len())?;
+    }
+    for code in &codes {
+        code.write_tree(&mut writer, alphabet_size);
+    }
+    let mut bits = writer.bit_len();
+    for (code, histogram) in codes.iter().zip(&result.histograms) {
+        bits += code.data_bits(histogram);
+    }
+    Some(bits)
+}
+
 fn prefix_codes(
     histograms: &[Vec<usize>],
     alphabet_size: u16,
@@ -1336,6 +1475,52 @@ mod tests {
             brotli_decompressor::BrotliResult::ResultSuccess
         ));
         assert_eq!(&decoded[..info.decoded_size], input);
+    }
+
+    #[test]
+    fn distance_context_follows_wire_copy_length() {
+        let parsed = super::MatchCommand {
+            insert_start: 0,
+            insert_length: 0,
+            copy_length: 10,
+            copy_length_code: 2,
+            distance: 4,
+            distance_code: 0,
+        };
+        let encoded = super::encode_match(&parsed, 0, 0);
+        assert_eq!(encoded.distance_context, 0);
+    }
+
+    #[test]
+    fn high_quality_distance_context_models_round_trip() {
+        use super::super::match_finder::create_backward_references;
+        use super::build_bundle;
+        let source = include_bytes!("../../benches/fixtures/real/ShareTechMono-Regular.ttf");
+        let config =
+            EncoderConfig::new(DEFAULT_WINDOW_BITS, 10, crate::EncoderMode::Generic).unwrap();
+        let parse = create_backward_references(
+            source,
+            config.quality(),
+            config.max_backward_distance(),
+            config.max_distance(),
+            config.search_depth(),
+            config.max_lazy_delays(),
+        );
+        let bundle = build_bundle(source, 0, config, &parse.commands, parse.tail_start).unwrap();
+        let variants = bundle.high_quality_split_variants(source);
+        assert!(
+            variants
+                .iter()
+                .any(|(_, distance_map, _)| !distance_map.is_empty())
+        );
+        let encoded = try_compress(source, config).unwrap();
+        let mut decoded = vec![0; source.len() + 1];
+        let info = brotli_decompressor::brotli_decode(&encoded, &mut decoded);
+        assert!(matches!(
+            info.result,
+            brotli_decompressor::BrotliResult::ResultSuccess
+        ));
+        assert_eq!(&decoded[..info.decoded_size], source.as_slice());
     }
 
     #[test]

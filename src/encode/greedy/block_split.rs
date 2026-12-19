@@ -844,15 +844,17 @@ fn write_block_length(writer: &mut BitWriter, code: &PrefixEncoding, length: usi
 // Start with the most frequent contexts so sparse rows can join an established
 // distribution. Unseen contexts default to the most frequent context's tree.
 fn greedy_cluster_histograms(histograms: &[Vec<usize>]) -> (Vec<u8>, Vec<Vec<usize>>) {
+    let totals: Vec<usize> = histograms.iter().map(|row| row.iter().sum()).collect();
     let mut order: Vec<usize> = (0..histograms.len()).collect();
-    order.sort_by_cached_key(|&id| std::cmp::Reverse(histograms[id].iter().sum::<usize>()));
+    order.sort_by_cached_key(|&id| std::cmp::Reverse(totals[id]));
     let mut map = vec![0; histograms.len()];
     let mut groups: Vec<Vec<usize>> = Vec::new();
     let mut costs = Vec::new();
-    let mut merged = Vec::new();
+    let mut group_totals = Vec::new();
     for id in order {
         let row = &histograms[id];
-        if row.iter().all(|&n| n == 0) {
+        let total = totals[id];
+        if total == 0 {
             break;
         }
         let row_cost = population_cost(row);
@@ -860,14 +862,8 @@ fn greedy_cluster_histograms(histograms: &[Vec<usize>]) -> (Vec<u8>, Vec<Vec<usi
         let mut index = groups.len();
         let mut best_merge = f64::INFINITY;
         let mut best_merge_index = 0;
-        if merged.len() != row.len() {
-            merged.resize(row.len(), 0);
-        }
         for (i, group) in groups.iter().enumerate() {
-            for (value, (&left, &right)) in merged.iter_mut().zip(group.iter().zip(row)) {
-                *value = left + right;
-            }
-            let delta = population_cost(&merged) - costs[i];
+            let delta = merged_population_cost(group, row, group_totals[i] + total) - costs[i];
             if delta < best_merge {
                 best_merge = delta;
                 best_merge_index = i;
@@ -884,11 +880,13 @@ fn greedy_cluster_histograms(histograms: &[Vec<usize>]) -> (Vec<u8>, Vec<Vec<usi
         map[id] = index as u8;
         if index == groups.len() {
             costs.push(row_cost);
+            group_totals.push(total);
             groups.push(row.clone());
         } else {
             for (n, add) in groups[index].iter_mut().zip(row) {
                 *n += add;
             }
+            group_totals[index] += total;
             costs[index] += best;
         }
     }
@@ -902,21 +900,24 @@ fn remap_cluster_histograms(
     if groups.len() <= 1 || histograms.is_empty() {
         return (vec![0; histograms.len()], groups);
     }
+    let group_totals: Vec<usize> = groups.iter().map(|group| group.iter().sum()).collect();
     let mut group_costs = Vec::with_capacity(groups.len());
     for group in &groups {
         group_costs.push(population_cost(group));
     }
     let mut remapped = vec![0_u8; histograms.len()];
     let mut new_groups = vec![vec![0_usize; histograms[0].len()]; groups.len()];
-    let mut merged = vec![0_usize; histograms[0].len()];
     for (id, row) in histograms.iter().enumerate() {
+        let row_total = row.iter().sum::<usize>();
+        if row_total == 0 {
+            remapped[id] = 0;
+            continue;
+        }
         let mut best_group = 0_usize;
         let mut best = f64::INFINITY;
         for (g, group) in groups.iter().enumerate() {
-            for (value, (&left, &right)) in merged.iter_mut().zip(group.iter().zip(row)) {
-                *value = left + right;
-            }
-            let cost = population_cost(&merged) - group_costs[g];
+            let cost =
+                merged_population_cost(group, row, group_totals[g] + row_total) - group_costs[g];
             if cost < best {
                 best = cost;
                 best_group = g;
@@ -963,6 +964,78 @@ pub(super) fn cluster_histograms_variants(
 pub(super) fn cluster(histograms: Vec<Vec<usize>>) -> Option<(Vec<u8>, Vec<Vec<usize>>)> {
     let (map, groups) = greedy_cluster_histograms(&histograms);
     (groups.len() > 1).then_some((map, groups))
+}
+
+fn merged_population_cost(left: &[usize], right: &[usize], total: usize) -> f64 {
+    const ONE: f64 = 12.0;
+    const TWO: f64 = 20.0;
+    const THREE: f64 = 28.0;
+    const FOUR: f64 = 37.0;
+    if total == 0 {
+        return ONE;
+    }
+    let table = log2_table();
+    let total_log = fast_log2(total, table);
+    let mut nonzero_count = 0_usize;
+    let mut first = [0_usize; 4];
+    let mut bits = 0.0_f64;
+    let mut max_depth = 1_usize;
+    let mut depth_histo = [0_usize; CODE_LENGTH_CODES];
+    let mut index = 0_usize;
+    let len = left.len();
+    while index < len {
+        let count = left[index] + right[index];
+        if count > 0 {
+            if nonzero_count < 4 {
+                first[nonzero_count] = count;
+            }
+            nonzero_count += 1;
+            let log2p = total_log - fast_log2(count, table);
+            bits += count as f64 * log2p;
+            let depth = (log2p + 0.5) as usize;
+            let depth = depth.min(15);
+            max_depth = max_depth.max(depth);
+            depth_histo[depth] += 1;
+            index += 1;
+        } else {
+            let mut reps = 1_usize;
+            index += 1;
+            while index < len && left[index] + right[index] == 0 {
+                reps += 1;
+                index += 1;
+            }
+            if index == len {
+                break;
+            }
+            if reps < 3 {
+                depth_histo[0] += reps;
+            } else {
+                let mut reps = reps - 2;
+                while reps > 0 {
+                    depth_histo[17] += 1;
+                    bits += 3.0;
+                    reps >>= 3;
+                }
+            }
+        }
+    }
+    match nonzero_count {
+        0 | 1 => ONE,
+        2 => TWO + total as f64,
+        3 => {
+            let a = first[0];
+            let b = first[1];
+            let c = first[2];
+            THREE + (2 * (a + b + c) - a.max(b).max(c)) as f64
+        }
+        4 => {
+            first.sort_unstable_by(|a, b| b.cmp(a));
+            let h23 = first[2] + first[3];
+            let hmax = h23.max(first[0]);
+            FOUR + (3 * h23 + 2 * (first[0] + first[1]) - hmax) as f64
+        }
+        _ => bits + (18 + 2 * max_depth) as f64 + estimate_entropy(&depth_histo),
+    }
 }
 
 fn population_cost(histogram: &[usize]) -> f64 {
