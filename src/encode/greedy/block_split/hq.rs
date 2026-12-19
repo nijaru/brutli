@@ -163,7 +163,6 @@ fn find_blocks<T: Symbol>(
     }
     let costs = &mut costs[..count];
     costs.fill(0.0);
-    switch_signal.fill(0);
     for (byte_index, (&symbol, slot)) in data.iter().zip(switch_signal.iter_mut()).enumerate() {
         let row = &insert_cost[symbol.index() * count..(symbol.index() + 1) * count];
         let mut minimum = f64::INFINITY;
@@ -371,7 +370,8 @@ pub(crate) fn split_symbols_variants<T: Symbol>(
     let mut switch_signal = vec![0_u128; data.len()];
     let mut num_blocks = 0_usize;
     let iterations = if quality < 11 { 3 } else { 10 };
-    for _ in 0..iterations {
+    let mut next = Vec::new();
+    for pass in 0..iterations {
         num_blocks = find_blocks(
             data,
             alphabet_size,
@@ -383,8 +383,17 @@ pub(crate) fn split_symbols_variants<T: Symbol>(
             &mut block_ids,
         );
         count = remap_block_ids(&mut block_ids, count);
-        build_block_histograms(data, &block_ids, &mut histograms, count);
-        histograms.truncate(count);
+        if count == 1 || pass + 1 == iterations {
+            break;
+        }
+        // The next search depends only on these histograms. Once stable,
+        // every remaining iteration would choose exactly the same blocks.
+        next.resize_with(count, || vec![0; alphabet_size]);
+        build_block_histograms(data, &block_ids, &mut next, count);
+        if next == histograms {
+            break;
+        }
+        std::mem::swap(&mut histograms, &mut next);
     }
     cluster_blocks_variants(data, &block_ids, alphabet_size, num_blocks, quality >= 11)
 }

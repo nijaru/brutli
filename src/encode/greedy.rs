@@ -751,7 +751,23 @@ impl EncodingBundle {
         let mut chosen_literal = (self.literal_map.clone(), self.splits.literal.clone());
         if literal_count != 0 {
             let mut literal_candidates: Vec<(Vec<u8>, SplitResult)> = Vec::new();
-            let mut add_literal_split = |split: &block_split::BlockSplit| {
+            let data: Vec<u8> = self
+                .literal_positions(input.len())
+                .map(|position| input[position])
+                .collect();
+            let (literal_split, literal_alternates) =
+                hq_split_symbols_variants(&data, 256, self.config.quality(), HqKind::Literal);
+            // Distinct clustering methods can produce the same partition.
+            // Context histograms depend only on that partition and the input.
+            let mut seen = Vec::new();
+            for split in [&self.splits.literal.split, &literal_split.split]
+                .into_iter()
+                .chain(literal_alternates.iter().map(|alt| &alt.split))
+            {
+                if seen.contains(&split) {
+                    continue;
+                }
+                seen.push(split);
                 let mut histograms = vec![vec![0; 256]; split.num_types() * 64];
                 for (position, block) in self
                     .literal_positions(input.len())
@@ -771,17 +787,6 @@ impl EncodingBundle {
                         },
                     ));
                 }
-            };
-            add_literal_split(&self.splits.literal.split);
-            let data: Vec<u8> = self
-                .literal_positions(input.len())
-                .map(|position| input[position])
-                .collect();
-            let (literal_split, literal_alternates) =
-                hq_split_symbols_variants(&data, 256, self.config.quality(), HqKind::Literal);
-            add_literal_split(&literal_split.split);
-            for alternate in &literal_alternates {
-                add_literal_split(&alternate.split);
             }
             let mut best_bits = None;
             for (map, candidate) in literal_candidates {

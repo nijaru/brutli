@@ -21,7 +21,7 @@ const BLOCK_LENGTH_EXTRA_BITS: [u8; BLOCK_LENGTH_ALPHABET_SIZE] = [
     2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 6, 6, 7, 8, 9, 10, 11, 12, 13, 24,
 ];
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct BlockSplit {
     types: Vec<u8>,
     lengths: Vec<usize>,
@@ -980,6 +980,19 @@ fn combines_cluster_histograms(histograms: &[Vec<usize>]) -> Option<Clusters> {
         size: usize,
         members: Vec<usize>,
     }
+    impl Group {
+        fn merged_cost(&self, other: &Self) -> f64 {
+            // Empty contexts still affect cluster sizes and tie-breaking,
+            // but adding them cannot change the symbol distribution.
+            if self.total == 0 {
+                other.cost
+            } else if other.total == 0 {
+                self.cost
+            } else {
+                merged_population_cost(&self.hist, &other.hist, self.total + other.total)
+            }
+        }
+    }
     fn cluster_cost_diff(size_a: usize, size_b: usize) -> f64 {
         let size_c = size_a + size_b;
         let table = log2_table();
@@ -1001,11 +1014,7 @@ fn combines_cluster_histograms(histograms: &[Vec<usize>]) -> Option<Clusters> {
         let mut heap: BinaryHeap<Reverse<Pair>> = BinaryHeap::new();
         for a in 0..n {
             for b in a + 1..n {
-                let merged = merged_population_cost(
-                    &groups[a].hist,
-                    &groups[b].hist,
-                    groups[a].total + groups[b].total,
-                );
+                let merged = groups[a].merged_cost(&groups[b]);
                 let delta = pair_delta(&groups[a], &groups[b], merged);
                 if delta < 0.0 {
                     heap.push(Reverse(Pair {
@@ -1018,16 +1027,13 @@ fn combines_cluster_histograms(histograms: &[Vec<usize>]) -> Option<Clusters> {
                 }
             }
         }
+        let mut remaining = n;
         while let Some(Reverse(pair)) = heap.pop() {
             let (a, b) = (pair.a, pair.b);
             if !active[a] || !active[b] || version[a] != pair.va || version[b] != pair.vb {
                 continue;
             }
-            let merged = merged_population_cost(
-                &groups[a].hist,
-                &groups[b].hist,
-                groups[a].total + groups[b].total,
-            );
+            let merged = groups[a].merged_cost(&groups[b]);
             let members = std::mem::take(&mut groups[b].members);
             groups[a].members.extend(members);
             groups[a].total += groups[b].total;
@@ -1039,16 +1045,20 @@ fn combines_cluster_histograms(histograms: &[Vec<usize>]) -> Option<Clusters> {
             }
             active[b] = false;
             version[a] += 1;
+            remaining -= 1;
+            // Most queued pairs become stale as the batch shrinks. Rebuild
+            // only when stale entries outnumber all possible live pairs.
+            if heap.len() > remaining * (remaining - 1) {
+                heap.retain(|Reverse(p)| {
+                    active[p.a] && active[p.b] && version[p.a] == p.va && version[p.b] == p.vb
+                });
+            }
             for (k, &is_active) in active.iter().enumerate() {
                 if k == a || !is_active {
                     continue;
                 }
                 let (x, y) = if a < k { (a, k) } else { (k, a) };
-                let merged = merged_population_cost(
-                    &groups[x].hist,
-                    &groups[y].hist,
-                    groups[x].total + groups[y].total,
-                );
+                let merged = groups[x].merged_cost(&groups[y]);
                 let delta = pair_delta(&groups[x], &groups[y], merged);
                 if delta < 0.0 {
                     heap.push(Reverse(Pair {
@@ -1190,7 +1200,16 @@ pub(super) fn cluster(histograms: Vec<Vec<usize>>) -> Option<(Vec<u8>, Vec<Vec<u
     (groups.len() > 1).then_some((map, groups))
 }
 
+fn population_cost(histogram: &[usize]) -> f64 {
+    population_cost_by(histogram.len(), histogram.iter().sum(), |i| histogram[i])
+}
+
 fn merged_population_cost(left: &[usize], right: &[usize], total: usize) -> f64 {
+    debug_assert_eq!(left.len(), right.len());
+    population_cost_by(left.len(), total, |i| left[i] + right[i])
+}
+
+fn population_cost_by(len: usize, total: usize, frequency: impl Fn(usize) -> usize) -> f64 {
     const ONE: f64 = 12.0;
     const TWO: f64 = 20.0;
     const THREE: f64 = 28.0;
@@ -1206,9 +1225,8 @@ fn merged_population_cost(left: &[usize], right: &[usize], total: usize) -> f64 
     let mut max_depth = 1_usize;
     let mut depth_histo = [0_usize; CODE_LENGTH_CODES];
     let mut index = 0_usize;
-    let len = left.len();
     while index < len {
-        let count = left[index] + right[index];
+        let count = frequency(index);
         if count > 0 {
             if nonzero_count < 4 {
                 first[nonzero_count] = count;
@@ -1224,7 +1242,7 @@ fn merged_population_cost(left: &[usize], right: &[usize], total: usize) -> f64 
         } else {
             let mut reps = 1_usize;
             index += 1;
-            while index < len && left[index] + right[index] == 0 {
+            while index < len && frequency(index) == 0 {
                 reps += 1;
                 index += 1;
             }
@@ -1260,90 +1278,6 @@ fn merged_population_cost(left: &[usize], right: &[usize], total: usize) -> f64 
         }
         _ => bits + (18 + 2 * max_depth) as f64 + estimate_entropy(&depth_histo),
     }
-}
-
-fn population_cost(histogram: &[usize]) -> f64 {
-    const ONE: f64 = 12.0;
-    const TWO: f64 = 20.0;
-    const THREE: f64 = 28.0;
-    const FOUR: f64 = 37.0;
-    let mut nonzero = [0_usize; 5];
-    let mut count = 0_usize;
-    let mut total = 0_usize;
-    for (symbol, &n) in histogram.iter().enumerate() {
-        total += n;
-        if n > 0 {
-            if count < 4 {
-                nonzero[count] = symbol;
-            }
-            count += 1;
-        }
-    }
-    if total == 0 {
-        return ONE;
-    }
-    if count == 1 {
-        return ONE;
-    }
-    if count == 2 {
-        return TWO + total as f64;
-    }
-    if count == 3 {
-        let a = histogram[nonzero[0]];
-        let b = histogram[nonzero[1]];
-        let c = histogram[nonzero[2]];
-        return THREE + (2 * (a + b + c) - a.max(b).max(c)) as f64;
-    }
-    if count == 4 {
-        let mut h = [
-            histogram[nonzero[0]],
-            histogram[nonzero[1]],
-            histogram[nonzero[2]],
-            histogram[nonzero[3]],
-        ];
-        h.sort_unstable_by(|a, b| b.cmp(a));
-        let h23 = h[2] + h[3];
-        let hmax = h23.max(h[0]);
-        return FOUR + (3 * h23 + 2 * (h[0] + h[1]) - hmax) as f64;
-    }
-    let table = log2_table();
-    let log2total = fast_log2(total, table);
-    let mut bits = 0.0_f64;
-    let mut max_depth = 1_usize;
-    let mut depth_histo = [0_usize; CODE_LENGTH_CODES];
-    let mut index = 0_usize;
-    while index < histogram.len() {
-        if histogram[index] > 0 {
-            let log2p = log2total - fast_log2(histogram[index], table);
-            bits += histogram[index] as f64 * log2p;
-            let depth = (log2p + 0.5) as usize;
-            let depth = depth.min(15);
-            max_depth = max_depth.max(depth);
-            depth_histo[depth] += 1;
-            index += 1;
-        } else {
-            let mut reps = 1_usize;
-            index += 1;
-            while index < histogram.len() && histogram[index] == 0 {
-                reps += 1;
-                index += 1;
-            }
-            if index == histogram.len() {
-                break;
-            }
-            if reps < 3 {
-                depth_histo[0] += reps;
-            } else {
-                let mut reps = reps - 2;
-                while reps > 0 {
-                    depth_histo[17] += 1;
-                    bits += 3.0;
-                    reps >>= 3;
-                }
-            }
-        }
-    }
-    bits + (18 + 2 * max_depth) as f64 + estimate_entropy(&depth_histo)
 }
 
 #[cfg(test)]
