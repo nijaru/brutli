@@ -68,6 +68,71 @@ fn matching_byte_mask(word: u64, byte: u8) -> u64 {
     value.wrapping_sub(0x0101_0101_0101_0101) & !value & 0x8080_8080_8080_8080
 }
 
+/// Scan candidate positions from nearest to farthest.
+pub(super) fn scan_short(
+    input: &[u8],
+    position: usize,
+    max_length: usize,
+    positions: std::ops::Range<usize>,
+    mut best_len: usize,
+    matches: &mut Vec<TreeMatch>,
+) -> usize {
+    // Short matches: scan backwards for 2..=3-byte matches close to the
+    // current position (upstream's best_len <= 2 loop). Check eight
+    // starting positions per word when the slice permits.
+    let stop = positions.start;
+    let first = input[position];
+    let second = input[position + 1];
+    let mut scan_end = positions.end;
+    'short_scan: while scan_end > stop {
+        if scan_end - stop >= 8 && scan_end < input.len() {
+            let base = scan_end - 8;
+            let word0 = u64::from_le_bytes(
+                input[base..base + 8]
+                    .try_into()
+                    .expect("word scan reads eight bytes"),
+            );
+            let word1 = u64::from_le_bytes(
+                input[base + 1..base + 9]
+                    .try_into()
+                    .expect("word scan reads eight bytes"),
+            );
+            let mut hits = matching_byte_mask(word0, first) & matching_byte_mask(word1, second);
+            while hits != 0 {
+                let bit = 63 - hits.leading_zeros();
+                hits &= !(1_u64 << bit);
+                let scan = base + (bit >> 3) as usize;
+                let backward = position - scan;
+                let len = match_length(input, scan, position, max_length);
+                if len > best_len {
+                    best_len = len;
+                    matches.push(TreeMatch::lz77(backward, len));
+                    if len > 2 {
+                        break 'short_scan;
+                    }
+                }
+            }
+            scan_end = base;
+            continue;
+        }
+        scan_end -= 1;
+        if input[scan_end] != first || input[scan_end + 1] != second {
+            continue;
+        }
+        let backward = position - scan_end;
+        let len = match_length(input, scan_end, position, max_length);
+        if len > best_len {
+            best_len = len;
+            matches.push(TreeMatch::lz77(backward, len));
+            if len > 2 {
+                break 'short_scan;
+            }
+        }
+    }
+
+    best_len
+}
+
 /// The binary-tree hasher (upstream `HashToBinaryTree`).
 #[derive(Debug)]
 pub(super) struct HashTree {
@@ -211,7 +276,7 @@ impl HashTree {
     /// for H10): the short-match scan for lengths 2..=3 within 16 (64 for
     /// the HQ quality) bytes back, the tree matches, and the static
     /// dictionary through the full transform space. Returns matches sorted
-    /// by strictly increasing length and non-strictly increasing distance.
+    /// by increasing length and the count contributed by the short scan.
     #[inline(always)]
     pub(super) fn find_all_matches(
         &mut self,
@@ -221,65 +286,20 @@ impl HashTree {
         max_backward: usize,
         max_distance: usize,
         short_match_max_backward: usize,
-    ) -> &[TreeMatch] {
+    ) -> (&[TreeMatch], usize) {
         // Reuse the discovery buffer at every position, including across
         // calls to store_and_find, which also mutates the tree.
         let mut matches = std::mem::take(&mut self.matches);
         matches.clear();
-        let mut best_len = 1_usize;
-
-        // Short matches: scan backwards for 2..=3-byte matches close to the
-        // current position (upstream's best_len <= 2 loop). Check eight
-        // starting positions per word when the slice permits.
-        let stop = position.saturating_sub(short_match_max_backward.min(max_backward));
-        let first = input[position];
-        let second = input[position + 1];
-        let mut scan_end = position;
-        'short_scan: while scan_end > stop {
-            if scan_end - stop >= 8 && scan_end < input.len() {
-                let base = scan_end - 8;
-                let word0 = u64::from_le_bytes(
-                    input[base..base + 8]
-                        .try_into()
-                        .expect("word scan reads eight bytes"),
-                );
-                let word1 = u64::from_le_bytes(
-                    input[base + 1..base + 9]
-                        .try_into()
-                        .expect("word scan reads eight bytes"),
-                );
-                let mut hits = matching_byte_mask(word0, first) & matching_byte_mask(word1, second);
-                while hits != 0 {
-                    let bit = 63 - hits.leading_zeros();
-                    hits &= !(1_u64 << bit);
-                    let scan = base + (bit >> 3) as usize;
-                    let backward = position - scan;
-                    let len = match_length(input, scan, position, max_length);
-                    if len > best_len {
-                        best_len = len;
-                        matches.push(TreeMatch::lz77(backward, len));
-                        if len > 2 {
-                            break 'short_scan;
-                        }
-                    }
-                }
-                scan_end = base;
-                continue;
-            }
-            scan_end -= 1;
-            if input[scan_end] != first || input[scan_end + 1] != second {
-                continue;
-            }
-            let backward = position - scan_end;
-            let len = match_length(input, scan_end, position, max_length);
-            if len > best_len {
-                best_len = len;
-                matches.push(TreeMatch::lz77(backward, len));
-                if len > 2 {
-                    break 'short_scan;
-                }
-            }
-        }
+        let mut best_len = scan_short(
+            input,
+            position,
+            max_length,
+            position.saturating_sub(short_match_max_backward.min(max_backward))..position,
+            1,
+            &mut matches,
+        );
+        let short_count = matches.len();
 
         // Tree matches, if any comparison window remains.
         if best_len < max_length && position + 4 <= input.len() {
@@ -313,7 +333,7 @@ impl HashTree {
         }
 
         self.matches = matches;
-        &self.matches
+        (&self.matches, short_count)
     }
 
     /// Stores the hash at `position` without returning matches (upstream
@@ -388,7 +408,7 @@ mod tests {
         let mut tree = HashTree::new(window_bits(), input.len());
         tree.store_range(&input, 0, 17, (1 << 16) - 16);
 
-        let matches = tree.find_all_matches(
+        let (matches, _) = tree.find_all_matches(
             &input,
             17,
             input.len() - 17,
@@ -415,13 +435,13 @@ mod tests {
         // The 11-byte match sits at distance 17: within the WBITS 16
         // window it must appear; beyond a 4-byte window it must not.
         // Dictionary matches are suppressed to isolate the LZ77 check.
-        let far = tree.find_all_matches(&input, 17, input.len() - 17, (1 << 16) - 16, 0, 0);
+        let (far, _) = tree.find_all_matches(&input, 17, input.len() - 17, (1 << 16) - 16, 0, 0);
         assert!(
             far.iter().any(|m| m.distance == 17),
             "the distance-17 match must appear within the window"
         );
 
-        let near = tree.find_all_matches(
+        let (near, _) = tree.find_all_matches(
             &input,
             17,
             input.len() - 17,
@@ -444,7 +464,7 @@ mod tests {
         let max_backward = (1_usize << 22) - 16;
         let input = padded(b"time and more of it. ");
         let mut tree = HashTree::new(window_bits(), input.len());
-        let matches = tree.find_all_matches(
+        let (matches, _) = tree.find_all_matches(
             &input,
             0,
             input.len(),

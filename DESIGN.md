@@ -51,6 +51,12 @@ tree switches count literals, not source bytes: changing the parse moves those
 boundaries. The high-quality parser therefore uses global context prices and
 chooses regional trees after parsing.
 
+Q11 can reuse match discovery within one 256 KiB search horizon. The first
+pass records what the wider scan would find, not the first pass's chosen
+commands. Each later pass still evaluates its own recent distances and
+prices. If the wider scan could change which positions enter the tree, or
+packed matches exceed 4 MiB, discard the recording and search again.
+
 ## Dependencies and SIMD
 
 Brutli owns the codec algorithms. Use crates when their benefits in correctness,

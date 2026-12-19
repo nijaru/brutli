@@ -151,12 +151,14 @@ impl EncodingBundle {
         let mut best = scoring.score(self, None);
         // Only the first pass schedules work: q11 can try both contextual
         // and plain prices, starting from the same incoming distance cache.
+        let mut matches = None;
         let mut passes = [Some((first, costs)), None, None];
         for index in 0..passes.len() {
             let Some((pass, prices)) = passes[index].take() else {
                 break;
             };
-            let (parse, ring) = optimal::parse(input, start, config, initial, &prices, pass);
+            let (parse, ring) =
+                optimal::parse(input, start, config, initial, &prices, pass, &mut matches);
             if parse.commands.is_empty() {
                 continue;
             }
@@ -186,6 +188,7 @@ impl EncodingBundle {
             }
             best.consider(candidate);
         }
+        drop(matches);
         if let Some(candidate) = literal_only {
             best.consider(candidate);
         }

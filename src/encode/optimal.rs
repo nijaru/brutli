@@ -4,12 +4,15 @@
 //! and that path's recent distances. This prunes alternatives with different
 //! caches, so the result is a candidate, not a guarantee of optimality.
 
+mod discovery;
+
 use super::EncoderConfig;
 use super::command::{InsertCommand, InsertEncoding};
 use super::distance::{DistanceCode, RecentDistances};
-use super::hash_tree::{HashTree, STORE_LOOKAHEAD, TreeMatch};
+use super::hash_tree::TreeMatch;
 use super::match_finder::{MatchCommand, Parse};
 use super::match_length;
+use discovery::{Discovery, MatchCache};
 
 // Bound the predecessor graph independently of WBITS and the metablock size.
 const HORIZON: usize = 1 << 18;
@@ -487,16 +490,10 @@ pub(super) fn parse(
     initial: [usize; 4],
     costs: &Costs,
     pass: Pass,
+    cache: &mut Option<MatchCache>,
 ) -> (Parse, [usize; 4]) {
     let window = config.max_backward_distance();
-    let mut tree = HashTree::new(config.window_bits(), input.len());
-    let store_end = input.len().saturating_sub(STORE_LOOKAHEAD - 1);
-    tree.store_range(
-        input,
-        start.saturating_sub(window),
-        start.min(store_end),
-        window,
-    );
+    let mut discovery = Discovery::new(input, start, config, pass, cache);
     let mut result = Parse {
         commands: Vec::new(),
         tail_start: start,
@@ -513,10 +510,10 @@ pub(super) fn parse(
         literal_computed: 0,
         literal_cost: 0,
     };
-    let (width, short_scan, probes_primary, probes_other) = match pass {
-        Pass::Initial => (2, 16, 2, 2),
-        Pass::Refine => (4, 64, 16, 4),
-        Pass::Small => (2, 16, 16, 2),
+    let (width, probes_primary, probes_other) = match pass {
+        Pass::Initial => (2, 2, 2),
+        Pass::Refine => (4, 16, 4),
+        Pass::Small => (2, 16, 2),
     };
     let mut frontier = [0_usize; 4];
 
@@ -544,14 +541,7 @@ pub(super) fn parse(
             let backward = absolute.min(window);
             let limit = length - pos;
             search.ensure_literal_prefix(pos + LITERAL_LOOKAHEAD);
-            let matches = tree.find_all_matches(
-                input,
-                absolute,
-                limit,
-                backward,
-                config.max_distance(),
-                short_scan,
-            );
+            let matches = discovery.find(input, absolute, limit, backward, config.max_distance());
             for &from in &frontier[..frontier_len] {
                 let insert = pos - from + if from == 0 { pending } else { 0 };
                 let insert_encoding = InsertEncoding::new(insert);
@@ -601,18 +591,8 @@ pub(super) fn parse(
                     min_length = m.length + 1;
                 }
             }
-            // Avoid quadratic comparisons inside long periodic runs.
-            let advance = matches
-                .last()
-                .map_or(1, |m| if m.length >= 128 { m.length } else { 1 });
-            if advance > 1 {
-                tree.store_range(
-                    input,
-                    absolute + 1,
-                    (absolute + advance).min(store_end),
-                    window,
-                );
-            }
+            let longest = matches.last().map_or(0, |m| m.length);
+            let advance = discovery.advance(input, absolute, longest, window);
             pos += advance;
         }
 
@@ -749,7 +729,15 @@ mod tests {
         input[..3].copy_from_slice(b"abc");
         input.extend_from_slice(b"abc");
         for (initial, code) in [([97, 1, 2, 3], 9), ([1, 103, 2, 3], 14)] {
-            let (parse, ring) = parse(&input, 100, config, initial, &costs, Pass::Refine);
+            let (parse, ring) = parse(
+                &input,
+                100,
+                config,
+                initial,
+                &costs,
+                Pass::Refine,
+                &mut None,
+            );
             assert_eq!(parse.commands.len(), 1);
             assert_eq!(parse.commands[0].distance_code, code);
             assert_eq!(parse.tail_start, input.len());
@@ -764,7 +752,7 @@ mod tests {
         let mut input = vec![b'x'; HORIZON - 3];
         input.extend_from_slice(b"abcxyzxyzxyzxyzxyzxyzxyzxyzxyz");
         let initial = RecentDistances::default().values();
-        let (parse, ring) = parse(&input, 0, config, initial, &costs, Pass::Refine);
+        let (parse, ring) = parse(&input, 0, config, initial, &costs, Pass::Refine, &mut None);
         let mut cache = RecentDistances::default();
         let mut end = 0;
         for cmd in &parse.commands {
