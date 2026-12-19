@@ -82,7 +82,7 @@ pub(super) struct GreedyBlockSplitter {
 
 mod hq;
 mod segment;
-pub(super) use hq::{Kind as HqKind, split_symbols as hq_split_symbols};
+pub(super) use hq::{Kind as HqKind, split_symbols_variants as hq_split_symbols_variants};
 
 impl BlockSplit {
     pub(super) fn num_types(&self) -> usize {
@@ -843,18 +843,19 @@ fn write_block_length(writer: &mut BitWriter, code: &PrefixEncoding, length: usi
 
 // Start with the most frequent contexts so sparse rows can join an established
 // distribution. Unseen contexts default to the most frequent context's tree.
-pub(super) fn cluster_histograms(histograms: Vec<Vec<usize>>) -> (Vec<u8>, Vec<Vec<usize>>) {
-    let mut order: Vec<_> = histograms.into_iter().enumerate().collect();
-    order.sort_by_cached_key(|(_, h)| std::cmp::Reverse(h.iter().sum::<usize>()));
-    let mut map = vec![0; order.len()];
+fn greedy_cluster_histograms(histograms: &[Vec<usize>]) -> (Vec<u8>, Vec<Vec<usize>>) {
+    let mut order: Vec<usize> = (0..histograms.len()).collect();
+    order.sort_by_cached_key(|&id| std::cmp::Reverse(histograms[id].iter().sum::<usize>()));
+    let mut map = vec![0; histograms.len()];
     let mut groups: Vec<Vec<usize>> = Vec::new();
     let mut costs = Vec::new();
     let mut merged = Vec::new();
-    for (id, row) in order {
+    for id in order {
+        let row = &histograms[id];
         if row.iter().all(|&n| n == 0) {
             break;
         }
-        let row_cost = population_cost(&row);
+        let row_cost = population_cost(row);
         let mut best = row_cost;
         let mut index = groups.len();
         let mut best_merge = f64::INFINITY;
@@ -863,7 +864,7 @@ pub(super) fn cluster_histograms(histograms: Vec<Vec<usize>>) -> (Vec<u8>, Vec<V
             merged.resize(row.len(), 0);
         }
         for (i, group) in groups.iter().enumerate() {
-            for (value, (&left, &right)) in merged.iter_mut().zip(group.iter().zip(&row)) {
+            for (value, (&left, &right)) in merged.iter_mut().zip(group.iter().zip(row)) {
                 *value = left + right;
             }
             let delta = population_cost(&merged) - costs[i];
@@ -883,7 +884,7 @@ pub(super) fn cluster_histograms(histograms: Vec<Vec<usize>>) -> (Vec<u8>, Vec<V
         map[id] = index as u8;
         if index == groups.len() {
             costs.push(row_cost);
-            groups.push(row);
+            groups.push(row.clone());
         } else {
             for (n, add) in groups[index].iter_mut().zip(row) {
                 *n += add;
@@ -894,8 +895,73 @@ pub(super) fn cluster_histograms(histograms: Vec<Vec<usize>>) -> (Vec<u8>, Vec<V
     (map, groups)
 }
 
+fn remap_cluster_histograms(
+    histograms: &[Vec<usize>],
+    groups: Vec<Vec<usize>>,
+) -> (Vec<u8>, Vec<Vec<usize>>) {
+    if groups.len() <= 1 || histograms.is_empty() {
+        return (vec![0; histograms.len()], groups);
+    }
+    let mut group_costs = Vec::with_capacity(groups.len());
+    for group in &groups {
+        group_costs.push(population_cost(group));
+    }
+    let mut remapped = vec![0_u8; histograms.len()];
+    let mut new_groups = vec![vec![0_usize; histograms[0].len()]; groups.len()];
+    let mut merged = vec![0_usize; histograms[0].len()];
+    for (id, row) in histograms.iter().enumerate() {
+        let mut best_group = 0_usize;
+        let mut best = f64::INFINITY;
+        for (g, group) in groups.iter().enumerate() {
+            for (value, (&left, &right)) in merged.iter_mut().zip(group.iter().zip(row)) {
+                *value = left + right;
+            }
+            let cost = population_cost(&merged) - group_costs[g];
+            if cost < best {
+                best = cost;
+                best_group = g;
+            }
+        }
+        remapped[id] = best_group as u8;
+        for (dst, &src) in new_groups[best_group].iter_mut().zip(row) {
+            *dst += src;
+        }
+    }
+    let mut compact = vec![u8::MAX; groups.len()];
+    let mut compact_groups = Vec::new();
+    for (g, group) in new_groups.into_iter().enumerate() {
+        if group.iter().any(|&count| count != 0) {
+            compact[g] = compact_groups.len() as u8;
+            compact_groups.push(group);
+        }
+    }
+    if compact_groups.is_empty() {
+        return (vec![0; histograms.len()], groups);
+    }
+    for value in &mut remapped {
+        *value = compact[usize::from(*value)];
+    }
+    (remapped, compact_groups)
+}
+
+type Clusters = (Vec<u8>, Vec<Vec<usize>>);
+
+pub(super) fn cluster_histograms_variants(
+    histograms: Vec<Vec<usize>>,
+) -> (Clusters, Option<Clusters>) {
+    let (map, groups) = greedy_cluster_histograms(&histograms);
+    let alternate = if groups.len() > 1 {
+        let (remapped_map, remapped_groups) = remap_cluster_histograms(&histograms, groups.clone());
+        (remapped_map != map || remapped_groups != groups)
+            .then_some((remapped_map, remapped_groups))
+    } else {
+        None
+    };
+    ((map, groups), alternate)
+}
+
 pub(super) fn cluster(histograms: Vec<Vec<usize>>) -> Option<(Vec<u8>, Vec<Vec<usize>>)> {
-    let (map, groups) = cluster_histograms(histograms);
+    let (map, groups) = greedy_cluster_histograms(&histograms);
     (groups.len() > 1).then_some((map, groups))
 }
 

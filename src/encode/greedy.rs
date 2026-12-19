@@ -2,8 +2,9 @@ mod block_split;
 mod literal_context;
 
 use block_split::{
-    BlockCursor, BlockSplitEncoding, GreedyBlockSplitter, HqKind, SplitResult, cluster_histograms,
-    hq_split_symbols, write_context_map, write_trivial_context_map,
+    BlockCursor, BlockSplitEncoding, GreedyBlockSplitter, HqKind, SplitResult,
+    cluster_histograms_variants, hq_split_symbols_variants, write_context_map,
+    write_trivial_context_map,
 };
 
 use crate::decode::context::LiteralContextMode;
@@ -624,9 +625,9 @@ impl EncodingBundle {
 
     /// Build iterative high-quality block splits for every category. Evaluated
     /// once against the winning parse so the refinement passes stay cheap.
-    fn high_quality_splits(&self, input: &[u8]) -> Option<(Vec<u8>, GreedySplits)> {
+    fn high_quality_split_variants(&self, input: &[u8]) -> Vec<(Vec<u8>, GreedySplits)> {
         if self.config.quality() < 10 {
-            return None;
+            return Vec::new();
         }
         let command_symbols: Vec<u16> = self
             .commands
@@ -639,53 +640,89 @@ impl EncodingBundle {
             .iter()
             .filter_map(|command| command.distance.map(|distance| distance.symbol))
             .collect();
-        let command = hq_split_symbols(
+        let (command, command_alternate) = hq_split_symbols_variants(
             &command_symbols,
             usize::from(COMMAND_ALPHABET_SIZE),
             self.config.quality(),
             HqKind::Command,
         );
-        let distance = hq_split_symbols(
+        let (distance, distance_alternate) = hq_split_symbols_variants(
             &distance_symbols,
             usize::from(self.distance_alphabet),
             self.config.quality(),
             HqKind::Distance,
         );
         let literal_count = self.literal_frequencies.iter().sum::<usize>();
-        let (literal_map, literal) = if literal_count == 0 {
-            (self.literal_map.clone(), self.splits.literal.clone())
+        let (map, literal, literal_alternate) = if literal_count == 0 {
+            (self.literal_map.clone(), self.splits.literal.clone(), None)
         } else {
             let data: Vec<u8> = self
                 .literal_positions(input.len())
                 .map(|position| input[position])
                 .collect();
-            let split_result = hq_split_symbols(&data, 256, self.config.quality(), HqKind::Literal);
-            let split = split_result.split;
-            let mut histograms = vec![vec![0; 256]; split.num_types() * 64];
-            for (position, block) in self
-                .literal_positions(input.len())
-                .zip(split.symbol_types())
-            {
-                let context = super::literal_context_id(input, position, self.literal_mode);
-                histograms[block * 64 + context][usize::from(input[position])] += 1;
-            }
-            let (map, groups) = cluster_histograms(histograms);
-            (
-                map,
-                SplitResult {
-                    split,
-                    histograms: groups,
-                },
-            )
+            let build_literal = |split: block_split::BlockSplit| {
+                let mut histograms = vec![vec![0; 256]; split.num_types() * 64];
+                for (position, block) in self
+                    .literal_positions(input.len())
+                    .zip(split.symbol_types())
+                {
+                    let context = super::literal_context_id(input, position, self.literal_mode);
+                    histograms[block * 64 + context][usize::from(input[position])] += 1;
+                }
+                let ((map, groups), alternate) = cluster_histograms_variants(histograms);
+                let primary = (
+                    map,
+                    SplitResult {
+                        split: split.clone(),
+                        histograms: groups,
+                    },
+                );
+                let alternate = alternate.map(|(map, groups)| {
+                    (
+                        map,
+                        SplitResult {
+                            split,
+                            histograms: groups,
+                        },
+                    )
+                });
+                (primary, alternate)
+            };
+            let (literal_split, literal_split_alternate) =
+                hq_split_symbols_variants(&data, 256, self.config.quality(), HqKind::Literal);
+            let ((map, literal), context_alternate) = build_literal(literal_split.split);
+            let alternate = if let Some(alt_split) = literal_split_alternate {
+                let (alt_primary, alt_context) = build_literal(alt_split.split);
+                Some(alt_context.unwrap_or(alt_primary))
+            } else {
+                context_alternate
+            };
+            (map, literal, alternate)
         };
-        Some((
-            literal_map,
+        let has_alternate = literal_alternate.is_some()
+            || command_alternate.is_some()
+            || distance_alternate.is_some();
+        let mut variants = Vec::with_capacity(1 + usize::from(has_alternate));
+        variants.push((
+            map.clone(),
             GreedySplits {
-                literal,
-                command,
-                distance,
+                literal: literal.clone(),
+                command: command.clone(),
+                distance: distance.clone(),
             },
-        ))
+        ));
+        if has_alternate {
+            let (alternate_map, alternate_literal) = literal_alternate.unwrap_or((map, literal));
+            variants.push((
+                alternate_map,
+                GreedySplits {
+                    literal: alternate_literal,
+                    command: command_alternate.unwrap_or(command),
+                    distance: distance_alternate.unwrap_or(distance),
+                },
+            ));
+        }
+        variants
     }
 
     /// Price the next parse from actual symbols, but choose the winner by
@@ -849,10 +886,13 @@ impl EncodingBundle {
                 }
             }
         }
-        if let Some((map, splits)) = best.high_quality_splits(input) {
+        for (map, splits) in best.high_quality_split_variants(input) {
             let old_map = std::mem::replace(&mut best.literal_map, map);
             let old_splits = std::mem::replace(&mut best.splits, splits);
-            if size(&best) >= bits {
+            let trial = size(&best);
+            if trial < bits {
+                bits = trial;
+            } else {
                 best.literal_map = old_map;
                 best.splits = old_splits;
             }
