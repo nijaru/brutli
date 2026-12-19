@@ -223,10 +223,7 @@ impl Decoder {
             None => output.len(),
         };
 
-        let progress = self
-            .core
-            .process(input, &mut output[..allowed_output])
-            .map_err(map_core_error)?;
+        let progress = self.core.process(input, &mut output[..allowed_output])?;
 
         let total_output = self
             .total_output
@@ -488,9 +485,7 @@ pub fn decompress(input: &[u8], max_output_size: usize) -> Result<Vec<u8>, Decod
 pub fn decompress_with_limits(input: &[u8], limits: DecoderLimits) -> Result<Vec<u8>, DecodeError> {
     let decoder = decode::CoreDecoder::with_max_window_bits(limits.max_window_bits);
     let mut output = Vec::new();
-    let progress = decoder
-        .decode_all(input, &mut output, limits.max_output_size)
-        .map_err(map_core_error)?;
+    let progress = decoder.decode_all(input, &mut output, limits.max_output_size)?;
     match progress.status {
         Status::NeedInput if progress.consumed != input.len() => {
             Err(DecodeError::InvalidCompressedData)
@@ -503,22 +498,6 @@ pub fn decompress_with_limits(input: &[u8], limits: DecoderLimits) -> Result<Vec
             remaining: input.len() - progress.consumed,
         }),
         Status::Done => Ok(output),
-    }
-}
-
-fn map_core_error(error: decode::CoreError) -> DecodeError {
-    match error {
-        decode::CoreError::InvalidStreamHeader => DecodeError::InvalidStreamHeader,
-        decode::CoreError::InvalidMetaBlock => DecodeError::InvalidMetaBlock,
-        decode::CoreError::InvalidCompressedData => DecodeError::InvalidCompressedData,
-        decode::CoreError::NonZeroPadding => DecodeError::NonZeroPadding,
-        decode::CoreError::WindowLimitExceeded {
-            window_bits,
-            max_window_bits,
-        } => DecodeError::WindowLimitExceeded {
-            window_bits,
-            max_window_bits,
-        },
     }
 }
 

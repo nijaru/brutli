@@ -1,45 +1,15 @@
 use super::bit_reader::BitReader;
 use super::compressed_block::CompressedStatus;
-use super::compressed_metablock::{CompressedMetaBlockDecoder, CompressedMetaBlockError};
+use super::compressed_metablock::CompressedMetaBlockDecoder;
 use super::distance::RecentDistances;
 use super::history::{History, Output};
-use super::metablock_header::{MetaBlockHeaderDecoder, MetaBlockHeaderError, MetaBlockKind};
-use super::stream_header::{StreamHeaderDecoder, StreamHeaderError};
+use super::metablock_header::{MetaBlockHeaderDecoder, MetaBlockKind};
+use super::stream_header::StreamHeaderDecoder;
 
-use crate::{Progress, Status};
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum DecodeError {
-    StreamHeader(StreamHeaderError),
-    MetaBlockHeader(MetaBlockHeaderError),
-    Compressed(CompressedMetaBlockError),
-    NonZeroFinalPadding,
-    WindowLimitExceeded {
-        window_bits: u8,
-        max_window_bits: u8,
-    },
-}
-
-impl From<StreamHeaderError> for DecodeError {
-    fn from(error: StreamHeaderError) -> Self {
-        Self::StreamHeader(error)
-    }
-}
-
-impl From<MetaBlockHeaderError> for DecodeError {
-    fn from(error: MetaBlockHeaderError) -> Self {
-        Self::MetaBlockHeader(error)
-    }
-}
-
-impl From<CompressedMetaBlockError> for DecodeError {
-    fn from(error: CompressedMetaBlockError) -> Self {
-        Self::Compressed(error)
-    }
-}
+use crate::{DecodeError, Progress, Status};
 
 #[derive(Debug)]
-pub(super) struct Decoder {
+pub(crate) struct Decoder {
     reader: BitReader,
     stream_header: StreamHeaderDecoder,
     metablock_header: MetaBlockHeaderDecoder,
@@ -77,7 +47,7 @@ impl Default for Decoder {
 }
 
 impl Decoder {
-    pub(super) fn with_max_window_bits(max_window_bits: u8) -> Self {
+    pub(crate) fn with_max_window_bits(max_window_bits: u8) -> Self {
         Self {
             reader: BitReader::default(),
             stream_header: StreamHeaderDecoder::default(),
@@ -89,7 +59,7 @@ impl Decoder {
         }
     }
 
-    pub(super) fn process(
+    pub(crate) fn process(
         &mut self,
         input: &[u8],
         output: &mut [u8],
@@ -101,7 +71,7 @@ impl Decoder {
         Ok(result)
     }
 
-    pub(super) fn decode_all(
+    pub(crate) fn decode_all(
         mut self,
         input: &[u8],
         output: &mut Vec<u8>,
@@ -139,18 +109,15 @@ impl Decoder {
     ) -> Result<Progress, DecodeError> {
         let mut input_cursor = 0;
 
-        loop {
+        let status = loop {
             match self.phase {
                 Phase::StreamHeader => {
-                    let Some(header) =
-                        self.stream_header
-                            .decode(&mut self.reader, input, &mut input_cursor)?
+                    let Some(header) = self
+                        .stream_header
+                        .decode(&mut self.reader, input, &mut input_cursor)
+                        .map_err(|_| DecodeError::InvalidStreamHeader)?
                     else {
-                        return Ok(Progress {
-                            consumed: input_cursor,
-                            produced: output_cursor,
-                            status: Status::NeedInput,
-                        });
+                        break Status::NeedInput;
                     };
 
                     let window_bits = header.window_bits();
@@ -164,15 +131,12 @@ impl Decoder {
                     self.phase = Phase::MetaBlockHeader;
                 }
                 Phase::MetaBlockHeader => {
-                    let Some(header) =
-                        self.metablock_header
-                            .decode(&mut self.reader, input, &mut input_cursor)?
+                    let Some(header) = self
+                        .metablock_header
+                        .decode(&mut self.reader, input, &mut input_cursor)
+                        .map_err(|_| DecodeError::InvalidMetaBlock)?
                     else {
-                        return Ok(Progress {
-                            consumed: input_cursor,
-                            produced: output_cursor,
-                            status: Status::NeedInput,
-                        });
+                        break Status::NeedInput;
                     };
 
                     if let MetaBlockKind::Compressed { length }
@@ -199,41 +163,31 @@ impl Decoder {
                     ref mut decoder,
                     is_last,
                 } => {
-                    let progress = decoder.process(
-                        &mut self.reader,
-                        input,
-                        &mut input_cursor,
-                        Output {
-                            bytes: output.as_mut(),
-                            start: output_cursor,
-                            history: self
-                                .history
-                                .as_ref()
-                                .expect("stream header initializes history"),
-                        },
-                        &mut self.recent_distances,
-                    )?;
+                    let progress = decoder
+                        .process(
+                            &mut self.reader,
+                            input,
+                            &mut input_cursor,
+                            Output {
+                                bytes: output.as_mut(),
+                                start: output_cursor,
+                                history: self
+                                    .history
+                                    .as_ref()
+                                    .expect("stream header initializes history"),
+                            },
+                            &mut self.recent_distances,
+                        )
+                        .map_err(|_| DecodeError::InvalidCompressedData)?;
                     output_cursor += progress.produced;
 
                     match progress.status {
-                        CompressedStatus::NeedInput => {
-                            return Ok(Progress {
-                                consumed: input_cursor,
-                                produced: output_cursor,
-                                status: Status::NeedInput,
-                            });
-                        }
-                        CompressedStatus::NeedOutput => {
-                            return Ok(Progress {
-                                consumed: input_cursor,
-                                produced: output_cursor,
-                                status: Status::NeedOutput,
-                            });
-                        }
+                        CompressedStatus::NeedInput => break Status::NeedInput,
+                        CompressedStatus::NeedOutput => break Status::NeedOutput,
                         CompressedStatus::Done => {
                             if is_last {
                                 if !self.reader.align_to_byte_with_zero_fill() {
-                                    return Err(DecodeError::NonZeroFinalPadding);
+                                    return Err(DecodeError::NonZeroPadding);
                                 }
                                 self.phase = Phase::Done;
                             } else {
@@ -250,19 +204,11 @@ impl Decoder {
                     }
 
                     if output_cursor == output.len() {
-                        return Ok(Progress {
-                            consumed: input_cursor,
-                            produced: output_cursor,
-                            status: Status::NeedOutput,
-                        });
+                        break Status::NeedOutput;
                     }
 
                     if input_cursor == input.len() {
-                        return Ok(Progress {
-                            consumed: input_cursor,
-                            produced: output_cursor,
-                            status: Status::NeedInput,
-                        });
+                        break Status::NeedInput;
                     }
 
                     let count = remaining
@@ -289,11 +235,7 @@ impl Decoder {
                     }
 
                     if input_cursor == input.len() {
-                        return Ok(Progress {
-                            consumed: input_cursor,
-                            produced: output_cursor,
-                            status: Status::NeedInput,
-                        });
+                        break Status::NeedInput;
                     }
 
                     let count = remaining.min(input.len() - input_cursor);
@@ -303,15 +245,14 @@ impl Decoder {
                         is_last,
                     };
                 }
-                Phase::Done => {
-                    return Ok(Progress {
-                        consumed: input_cursor,
-                        produced: output_cursor,
-                        status: Status::Done,
-                    });
-                }
+                Phase::Done => break Status::Done,
             }
-        }
+        };
+        Ok(Progress {
+            consumed: input_cursor,
+            produced: output_cursor,
+            status,
+        })
     }
 
     #[cfg(test)]

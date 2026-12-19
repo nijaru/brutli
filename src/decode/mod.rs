@@ -32,73 +32,7 @@ mod var_len_uint8;
 
 pub(super) const RFC7932_MAX_WINDOW_BITS: u8 = 24;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum CoreError {
-    InvalidStreamHeader,
-    InvalidMetaBlock,
-    InvalidCompressedData,
-    NonZeroPadding,
-    WindowLimitExceeded {
-        window_bits: u8,
-        max_window_bits: u8,
-    },
-}
-
-#[derive(Debug)]
-pub(crate) struct CoreDecoder {
-    inner: decoder::Decoder,
-}
-
-impl Default for CoreDecoder {
-    fn default() -> Self {
-        Self::with_max_window_bits(RFC7932_MAX_WINDOW_BITS)
-    }
-}
-
-impl CoreDecoder {
-    pub(crate) fn with_max_window_bits(max_window_bits: u8) -> Self {
-        Self {
-            inner: decoder::Decoder::with_max_window_bits(max_window_bits),
-        }
-    }
-
-    pub(crate) fn process(
-        &mut self,
-        input: &[u8],
-        output: &mut [u8],
-    ) -> Result<crate::Progress, CoreError> {
-        self.inner.process(input, output).map_err(CoreError::from)
-    }
-
-    pub(crate) fn decode_all(
-        self,
-        input: &[u8],
-        output: &mut Vec<u8>,
-        limit: usize,
-    ) -> Result<crate::Progress, CoreError> {
-        self.inner
-            .decode_all(input, output, limit)
-            .map_err(CoreError::from)
-    }
-}
-
-impl From<decoder::DecodeError> for CoreError {
-    fn from(error: decoder::DecodeError) -> Self {
-        match error {
-            decoder::DecodeError::StreamHeader(_) => CoreError::InvalidStreamHeader,
-            decoder::DecodeError::MetaBlockHeader(_) => CoreError::InvalidMetaBlock,
-            decoder::DecodeError::Compressed(_) => CoreError::InvalidCompressedData,
-            decoder::DecodeError::NonZeroFinalPadding => CoreError::NonZeroPadding,
-            decoder::DecodeError::WindowLimitExceeded {
-                window_bits,
-                max_window_bits,
-            } => CoreError::WindowLimitExceeded {
-                window_bits,
-                max_window_bits,
-            },
-        }
-    }
-}
+pub(crate) use decoder::Decoder as CoreDecoder;
 
 #[cfg(feature = "fuzzing")]
 pub(crate) fn fuzz_decode(input: &[u8]) {
