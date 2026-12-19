@@ -24,6 +24,13 @@ impl Matcher {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    Buffering,
+    Streaming,
+    Finished,
+}
+
 /// Incremental encoder. Match history spans metablocks at qualities 2–11.
 /// Qualities 0 and 1 reset the hash table for each fragment but still carry
 /// the decoder's recent distances across fragment boundaries.
@@ -35,10 +42,7 @@ pub(crate) struct StreamEncoder {
     window: Vec<u8>,
     /// Window-relative frontier of emitted input; equals the parse frontier.
     flushed: usize,
-    /// Whether the stream header has been written.
-    started: bool,
-    /// Whether the terminating metablock has been emitted.
-    finished: bool,
+    phase: Phase,
 }
 
 impl StreamEncoder {
@@ -54,8 +58,7 @@ impl StreamEncoder {
             writer: BitWriter::default(),
             window: Vec::new(),
             flushed: 0,
-            started: false,
-            finished: false,
+            phase: Phase::Buffering,
         }
     }
 
@@ -67,8 +70,7 @@ impl StreamEncoder {
         self.writer.reset();
         self.window.clear();
         self.flushed = 0;
-        self.started = false;
-        self.finished = false;
+        self.phase = Phase::Buffering;
     }
 
     fn chunk_cap(&self) -> usize {
@@ -135,50 +137,32 @@ impl StreamEncoder {
     /// and drains completed output bytes into `output`. Idempotent: further
     /// calls only drain.
     pub(crate) fn finish(&mut self, output: &mut [u8]) -> Progress {
-        if !self.finished {
-            if !self.started {
-                // No chunk filled, so the whole input is buffered below one
-                // chunk: delegate to the one-shot ladder so small streams keep
-                // their exact one-shot form.
+        match self.phase {
+            Phase::Finished => return self.drain(output),
+            Phase::Buffering => {
+                // No header written yet: preserve the one-shot representation.
                 let stream = compress_with_config(&self.window, self.config, self.matcher.finder());
                 self.writer = BitWriter::from_bytes(stream);
-                self.window.clear();
-                self.flushed = 0;
-            } else if self.config.quality() <= 1 {
-                // Fragment paths: the final fragment is a non-last metablock
-                // sequence, terminated by the empty last metablock exactly
-                // like the one-shot fragment output.
-                if self.window.len() > self.flushed {
-                    self.emit(false);
-                }
-                write_final_empty_metablock(&mut self.writer);
-                self.writer.align_to_byte();
-            } else {
-                let mut terminated = false;
-                while self.window.len() > self.flushed {
-                    let remaining = self.window.len() - self.flushed;
-                    let is_last = remaining <= self.chunk_cap();
-                    self.emit(is_last);
-                    terminated |= is_last;
-                }
-                if !terminated {
-                    // Input ended exactly at a mid-stream chunk boundary; the
-                    // stream still needs a terminating last metablock.
-                    write_final_empty_metablock(&mut self.writer);
-                }
+            }
+            Phase::Streaming => {
+                // process emits only after seeing one byte of the next chunk.
+                let pending = self.window.len() - self.flushed;
+                debug_assert!((1..=self.chunk_cap()).contains(&pending));
+                self.emit(true);
                 self.writer.align_to_byte();
             }
-            self.finished = true;
         }
-
+        self.window.clear();
+        self.flushed = 0;
+        self.phase = Phase::Finished;
         self.drain(output)
     }
 
     fn emit(&mut self, is_last: bool) {
         debug_assert!(self.window.len() > self.flushed);
-        if !self.started {
+        if self.phase == Phase::Buffering {
             write_window_bits(&mut self.writer, self.config.window_bits());
-            self.started = true;
+            self.phase = Phase::Streaming;
         }
 
         let chunk_start = self.flushed;
@@ -193,7 +177,10 @@ impl StreamEncoder {
                     self.config,
                     is_last,
                 );
-                // Only positions within the backward window can be referenced again.
+                // Only a subsequent chunk needs compacted match history.
+                if is_last {
+                    return;
+                }
                 let dropped = end.saturating_sub(self.config.max_backward_distance());
                 if dropped != 0 {
                     self.window.drain(..dropped);
@@ -211,7 +198,12 @@ impl StreamEncoder {
                     self.config,
                     ring,
                 );
-                self.window.drain(..end);
+                if is_last {
+                    // Fragment blocks are always non-final on the wire.
+                    write_final_empty_metablock(&mut self.writer);
+                } else {
+                    self.window.drain(..end);
+                }
             }
         }
     }
@@ -222,7 +214,7 @@ impl StreamEncoder {
         let produced = self.writer.drain_bytes(output);
         let status = if self.writer.queued_bytes() > 0 {
             Status::NeedOutput
-        } else if self.finished {
+        } else if self.phase == Phase::Finished {
             Status::Done
         } else {
             Status::NeedInput
@@ -301,6 +293,23 @@ mod tests {
         let one_shot = crate::encode::compress(&source);
         assert_eq!(streamed, one_shot);
         assert_eq!(decompress(&streamed, source.len()).unwrap(), source);
+    }
+
+    #[test]
+    fn finish_keeps_the_lookahead_byte_with_output_still_queued() {
+        for quality in [0, 1, 5] {
+            let config = EncoderConfig::new(10, quality, crate::EncoderMode::Generic).unwrap();
+            let mut encoder = StreamEncoder::new(config);
+            let mut source = vec![b'a'; encoder.chunk_cap()];
+            source.push(b'b');
+            let progress = encoder.process(&source, &mut []);
+            assert_eq!(progress.consumed, source.len());
+            assert_eq!(progress.status, Status::NeedOutput);
+            assert_eq!(encoder.finish(&mut []).status, Status::NeedOutput);
+            let mut output = Vec::new();
+            drive_to_completion(&mut encoder, &mut output);
+            assert_eq!(decompress(&output, source.len()).unwrap(), source);
+        }
     }
 
     #[test]
