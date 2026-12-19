@@ -57,7 +57,11 @@ reader.read_to_end(&mut decoded)?;
 ```
 
 `Decoder::new` and `DecoderReader::new` leave decoded output unbounded. Use a
-configured decoder for untrusted input.
+configured decoder for untrusted input. In the example above, the 16 MiB
+output limit counts decoded bytes across calls. The window limit of 22 lets
+the decoder grow its history buffer to 4 MiB (`2^22` bytes). These limits
+don't cap total memory or CPU time. Budget separately for decoding tables,
+caller buffers and concurrent streams.
 
 ## Encoding
 

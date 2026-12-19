@@ -107,7 +107,15 @@ impl History {
 
         let mut remaining = bytes;
         if self.buffer.len() < self.ring_size {
-            let grow = remaining.len().min(self.ring_size - self.buffer.len());
+            let len = self.buffer.len();
+            let grow = remaining.len().min(self.ring_size - len);
+            let capacity = self.buffer.capacity();
+            if len + grow > capacity {
+                // Uneven output chunks can make Vec's last doubling reserve
+                // nearly two rings. Keep geometric growth, capped at one.
+                let target = (capacity * 2).max(8).max(len + grow).min(self.ring_size);
+                self.buffer.reserve_exact(target - len);
+            }
             self.buffer.extend_from_slice(&remaining[..grow]);
             self.write = self.buffer.len() & self.ring_mask;
             remaining = &remaining[grow..];
@@ -304,6 +312,24 @@ mod tests {
         let history = History::new(24);
         assert_eq!(history.allocated_len(), 0);
         assert_eq!(history.max_backward_distance(), 0);
+    }
+
+    #[test]
+    fn history_growth_stays_within_the_ring_for_uneven_chunks() {
+        for chunk in [257, 960, 1024, 4096] {
+            let mut history = History::new(10);
+            let bytes = vec![42; chunk];
+            for _ in 0..6 {
+                history.commit(&bytes, false);
+                assert!(
+                    history.buffer.capacity() <= history.ring_size,
+                    "chunk={chunk}"
+                );
+            }
+            assert_eq!(history.max_backward_distance(), 1024 - 16);
+            history.commit(&[], true);
+            assert_eq!(history.buffer.capacity(), 0);
+        }
     }
 
     #[test]
