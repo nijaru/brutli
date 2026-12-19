@@ -1,5 +1,6 @@
 mod block_split;
 mod literal_context;
+mod refine;
 
 use block_split::{
     BlockCursor, BlockSplitEncoding, GreedyBlockSplitter, HqKind, SplitResult,
@@ -660,11 +661,8 @@ impl EncodingBundle {
     /// every category. Each category is chosen independently by exact wire cost
     /// (split headers and switches, context map, trees and data bits), then the
     /// combined split bundle is returned as a single candidate.
-    fn high_quality_split_variants(&self, input: &[u8]) -> Vec<(Vec<u8>, Vec<u8>, GreedySplits)> {
-        if self.config.quality() < 10 {
-            return Vec::new();
-        }
-        let optimize = self.config.quality() >= 4;
+    fn high_quality_split(&self, input: &[u8]) -> (Vec<u8>, Vec<u8>, GreedySplits) {
+        debug_assert!(self.config.quality() >= 10);
         let mut command_symbols = Vec::with_capacity(self.commands.len() + 1);
         let mut distance_entries = Vec::new();
         for encoded in self.encoded_matches() {
@@ -691,8 +689,7 @@ impl EncodingBundle {
         let mut chosen_command = self.splits.command.clone();
         let mut best_bits = None;
         for candidate in command_candidates {
-            if let Some(bits) =
-                category_model_bits(&[], &candidate, COMMAND_ALPHABET_SIZE, optimize, None, 0)
+            if let Some(bits) = category_model_bits(&[], &candidate, COMMAND_ALPHABET_SIZE, None, 0)
                 && best_bits.is_none_or(|best| bits < best)
             {
                 best_bits = Some(bits);
@@ -740,14 +737,9 @@ impl EncodingBundle {
         let mut chosen_distance_map = Vec::new();
         let mut best_bits = None;
         for (map, candidate) in distance_candidates {
-            if let Some(bits) = category_model_bits(
-                &map,
-                &candidate,
-                self.distance_alphabet,
-                optimize,
-                Some(2),
-                0,
-            ) && best_bits.is_none_or(|best| bits < best)
+            if let Some(bits) =
+                category_model_bits(&map, &candidate, self.distance_alphabet, Some(2), 0)
+                && best_bits.is_none_or(|best| bits < best)
             {
                 best_bits = Some(bits);
                 chosen_distance = candidate;
@@ -794,8 +786,7 @@ impl EncodingBundle {
             let mut best_bits = None;
             for (map, candidate) in literal_candidates {
                 let header_bits = 2 * candidate.split.num_types();
-                if let Some(bits) =
-                    category_model_bits(&map, &candidate, 256, optimize, Some(6), header_bits)
+                if let Some(bits) = category_model_bits(&map, &candidate, 256, Some(6), header_bits)
                     && best_bits.is_none_or(|best| bits < best)
                 {
                     best_bits = Some(bits);
@@ -804,7 +795,7 @@ impl EncodingBundle {
             }
         }
 
-        vec![(
+        (
             chosen_literal.0,
             chosen_distance_map,
             GreedySplits {
@@ -812,226 +803,7 @@ impl EncodingBundle {
                 command: chosen_command,
                 distance: chosen_distance,
             },
-        )]
-    }
-
-    /// Price the next parse from actual symbols, but choose the winner by
-    /// serialization, including tree headers, context maps and block splits.
-    /// Only the selected parse may advance the stream's distance cache.
-    fn refine(
-        self,
-        input: &[u8],
-        start: usize,
-        initial: [usize; 4],
-        is_last: bool,
-        prefix_bits: usize,
-    ) -> (Self, Option<[usize; 4]>) {
-        let config = self.config;
-        let small_input = input.len() <= DUAL_PARSE_LIMIT;
-        let chunk_length = input.len() - start;
-        let dual_parse = config.quality() == 11 && small_input;
-        let passes: &[_] = match config.quality() {
-            10 if small_input => &[optimal::Pass::Small],
-            10 => &[optimal::Pass::Initial],
-            11 if uses_wide_q11_passes(chunk_length, &input[start..]) => {
-                &[optimal::Pass::Refine, optimal::Pass::Refine]
-            }
-            11 => &[optimal::Pass::Initial, optimal::Pass::Refine],
-            _ => return (self, None),
-        };
-        let size = |bundle: &Self| bundle.best_body_bits(is_last, input.len() - start, prefix_bits);
-        let prices = |bundle: &Self| {
-            let mut costs = optimal::Costs::new(
-                &bundle.literal_frequencies,
-                &bundle.command_frequencies,
-                &bundle.distance_frequencies,
-            );
-            if let Ok(map) = bundle.literal_map.as_slice().try_into() {
-                costs.set_contexts(map, &bundle.splits.literal.histograms, bundle.literal_mode);
-            }
-            costs
-        };
-        let mut costs = prices(&self);
-        if config.quality() >= 10 {
-            let literals = self.literal_frequencies.iter().sum::<usize>();
-            let commands = self.command_frequencies.iter().sum::<usize>();
-            // Quality 11's contextual reprice already prices moderately
-            // copy-heavy parses well; only smooth the strongly copy-heavy ones.
-            let max_literal_ratio = if config.quality() == 10 { 135 } else { 100 };
-            if literals * 100 <= commands * max_literal_ratio {
-                costs.blend_command_prices();
-            }
-        }
-        let mut best = self;
-        let mut bits = size(&best);
-        let mut distances = None;
-        let mut alternate_costs = None;
-        let literal_count: usize = best.literal_frequencies.iter().sum();
-        let literal_only = if config.quality() >= 10
-            && (LITERAL_ONLY_MIN_SIZE..=LITERAL_ONLY_MAX_SIZE).contains(&chunk_length)
-            && literal_count * 2 >= chunk_length
-            && let Some(mut candidate) = build_bundle(input, start, config, Vec::new(), start)
-        {
-            let mut candidate_bits = size(&candidate);
-            let choose = |candidate: &mut Self, current: usize, (map, split)| {
-                let old_map = std::mem::replace(&mut candidate.literal_map, map);
-                let old_split = std::mem::replace(&mut candidate.splits.literal, split);
-                let trial = size(candidate);
-                if trial < current {
-                    return trial;
-                }
-                candidate.literal_map = old_map;
-                candidate.splits.literal = old_split;
-                current
-            };
-            if let Some(global) = candidate.global_literals(input) {
-                candidate_bits = choose(&mut candidate, candidate_bits, global);
-            }
-            if let Some(regional) = candidate.regional_literals(input) {
-                candidate_bits = choose(&mut candidate, candidate_bits, regional);
-            }
-            for (map, distance_map, splits) in candidate.high_quality_split_variants(input) {
-                let old_map = std::mem::replace(&mut candidate.literal_map, map);
-                let old_distance_map = std::mem::replace(&mut candidate.distance_map, distance_map);
-                let old_splits = std::mem::replace(&mut candidate.splits, splits);
-                let trial = size(&candidate);
-                if trial < candidate_bits {
-                    candidate_bits = trial;
-                } else {
-                    candidate.literal_map = old_map;
-                    candidate.distance_map = old_distance_map;
-                    candidate.splits = old_splits;
-                }
-            }
-            Some((candidate, candidate_bits))
-        } else {
-            None
-        };
-        for (pass_index, &pass) in passes.iter().enumerate() {
-            let (parse, ring) = optimal::parse(input, start, config, initial, &costs, pass);
-            if parse.commands.is_empty() {
-                break;
-            }
-            let Some(mut candidate) =
-                build_bundle(input, start, config, parse.commands, parse.tail_start)
-            else {
-                break;
-            };
-            let mut candidate_bits = size(&candidate);
-            let regional = candidate.regional_literals(input);
-            let choose = |candidate: &mut Self, current: usize, (map, split)| {
-                let old_map = std::mem::replace(&mut candidate.literal_map, map);
-                let old_split = std::mem::replace(&mut candidate.splits.literal, split);
-                let trial = size(candidate);
-                if trial < current {
-                    return trial;
-                }
-                candidate.literal_map = old_map;
-                candidate.splits.literal = old_split;
-                current
-            };
-            if let Some(global) = candidate.global_literals(input) {
-                candidate_bits = choose(&mut candidate, candidate_bits, global);
-            }
-            // Reprice before regional selection: block switches are indexed by
-            // literal count, which is not stable across alternative parses.
-            if config.quality() == 11
-                && (matches!(pass, optimal::Pass::Initial) || pass_index + 1 < passes.len())
-            {
-                let plain = || {
-                    optimal::Costs::new(
-                        &candidate.literal_frequencies,
-                        &candidate.command_frequencies,
-                        &candidate.distance_frequencies,
-                    )
-                };
-                let compressible_utf8 = dual_parse
-                    && super::is_mostly_utf8(input)
-                    && candidate_bits * 4 < input.len() * 8;
-                let context_rich = candidate.splits.literal.histograms.len() > 5;
-                let plain_favored = compressible_utf8 && !context_rich;
-                if plain_favored {
-                    costs = plain();
-                } else {
-                    costs = prices(&candidate);
-                    if !compressible_utf8
-                        && dual_parse
-                        && candidate.literal_map.len() == 64
-                        && candidate.splits.literal.histograms.len() > 1
-                    {
-                        alternate_costs = Some(plain());
-                    }
-                }
-            }
-            if let Some(regional) = regional {
-                candidate_bits = choose(&mut candidate, candidate_bits, regional);
-            }
-            if candidate_bits < bits {
-                best = candidate;
-                bits = candidate_bits;
-                distances = Some(ring);
-            }
-        }
-        if let Some(alternate_cost) = alternate_costs {
-            let (parse, ring) = optimal::parse(
-                input,
-                start,
-                config,
-                initial,
-                &alternate_cost,
-                optimal::Pass::Refine,
-            );
-            if !parse.commands.is_empty()
-                && let Some(mut candidate) =
-                    build_bundle(input, start, config, parse.commands, parse.tail_start)
-            {
-                let mut candidate_bits = size(&candidate);
-                let regional = candidate.regional_literals(input);
-                let choose = |candidate: &mut Self, current: usize, (map, split)| {
-                    let old_map = std::mem::replace(&mut candidate.literal_map, map);
-                    let old_split = std::mem::replace(&mut candidate.splits.literal, split);
-                    let trial = size(candidate);
-                    if trial < current {
-                        return trial;
-                    }
-                    candidate.literal_map = old_map;
-                    candidate.splits.literal = old_split;
-                    current
-                };
-                if let Some(global) = candidate.global_literals(input) {
-                    candidate_bits = choose(&mut candidate, candidate_bits, global);
-                }
-                if let Some(regional) = regional {
-                    candidate_bits = choose(&mut candidate, candidate_bits, regional);
-                }
-                if candidate_bits < bits {
-                    best = candidate;
-                    bits = candidate_bits;
-                    distances = Some(ring);
-                }
-            }
-        }
-        if let Some((candidate, candidate_bits)) = literal_only
-            && candidate_bits < bits
-        {
-            best = candidate;
-            bits = candidate_bits;
-            distances = Some(initial);
-        }
-        for (map, distance_map, splits) in best.high_quality_split_variants(input) {
-            let old_map = std::mem::replace(&mut best.literal_map, map);
-            let old_distance_map = std::mem::replace(&mut best.distance_map, distance_map);
-            let old_splits = std::mem::replace(&mut best.splits, splits);
-            let trial = size(&best);
-            if trial < bits {
-                bits = trial;
-            } else {
-                best.literal_map = old_map;
-                best.distance_map = old_distance_map;
-                best.splits = old_splits;
-            }
-        }
-        (best, distances)
+        )
     }
 
     /// Moderate chunks whose greedy parse has a tiny literal share but a
@@ -1427,12 +1199,11 @@ fn category_model_bits(
     map: &[u8],
     result: &SplitResult,
     alphabet_size: u16,
-    optimize: bool,
     context_bits: Option<usize>,
     extra_header_bits: usize,
 ) -> Option<usize> {
     let split_encoding = block_split::BlockSplitEncoding::new(result.split.clone())?;
-    let codes = prefix_codes(&result.histograms, alphabet_size, optimize)?;
+    let codes = prefix_codes(&result.histograms, alphabet_size, true)?;
     let mut writer = BitWriter::default();
     split_encoding.write_header(&mut writer);
     if let Some(context_bits) = context_bits {
@@ -1638,24 +1409,18 @@ mod tests {
             config.max_lazy_delays(),
         );
         let mut bundle = build_bundle(source, 0, config, parse.commands, parse.tail_start).unwrap();
-        let variants = bundle.high_quality_split_variants(source);
-        assert!(
-            variants
-                .iter()
-                .any(|(_, distance_map, _)| !distance_map.is_empty())
-        );
-        for (literal_map, distance_map, splits) in variants {
-            bundle.literal_map = literal_map;
-            bundle.distance_map = distance_map;
-            bundle.splits = splits;
-            for prefix in 0..8 {
-                let mut writer = super::BitWriter::default();
-                bundle.write_best(&mut writer, source, true, source.len(), prefix);
-                assert_eq!(
-                    bundle.best_body_bits(true, source.len(), prefix),
-                    writer.bit_len()
-                );
-            }
+        let (literal_map, distance_map, splits) = bundle.high_quality_split(source);
+        assert!(!distance_map.is_empty());
+        bundle.literal_map = literal_map;
+        bundle.distance_map = distance_map;
+        bundle.splits = splits;
+        for prefix in 0..8 {
+            let mut writer = super::BitWriter::default();
+            bundle.write_best(&mut writer, source, true, source.len(), prefix);
+            assert_eq!(
+                bundle.best_body_bits(true, source.len(), prefix),
+                writer.bit_len()
+            );
         }
         let encoded = try_compress(source, config).unwrap();
         let mut decoded = vec![0; source.len() + 1];
