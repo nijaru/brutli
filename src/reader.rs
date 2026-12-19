@@ -1,6 +1,6 @@
 use std::io::{self, BufRead, Read};
 
-use crate::{DecodeError, DecodeStatus, Decoder};
+use crate::{DecodeError, Decoder, Status};
 
 /// A [`Read`] adapter that decodes one Brotli stream from a buffered reader.
 ///
@@ -26,7 +26,10 @@ use crate::{DecodeError, DecodeStatus, Decoder};
 ///     if length > 4 * 1024 * 1024 {
 ///         return Err(io::Error::new(io::ErrorKind::InvalidData, "frame too large"));
 ///     }
-///     let decoder = Decoder::with_limits(Some(16 * 1024 * 1024), 22);
+///     let decoder = Decoder::with_limits(brutli::DecoderLimits {
+///         max_output_size: 16 * 1024 * 1024,
+///         max_window_bits: 22,
+///     });
 ///     let mut reader = DecoderReader::with_decoder(input.take(length), decoder);
 ///     let mut message = Vec::new();
 ///     reader.read_to_end(&mut message)?;
@@ -53,7 +56,7 @@ use crate::{DecodeError, DecodeStatus, Decoder};
 pub struct DecoderReader<R> {
     inner: R,
     decoder: Decoder,
-    status: DecodeStatus,
+    status: Status,
 }
 
 impl<R> DecoderReader<R> {
@@ -62,7 +65,7 @@ impl<R> DecoderReader<R> {
         Self {
             inner,
             decoder: Decoder::new(),
-            status: DecodeStatus::NeedInput,
+            status: Status::NeedInput,
         }
     }
 
@@ -75,7 +78,7 @@ impl<R> DecoderReader<R> {
         Self {
             inner,
             decoder,
-            status: DecodeStatus::NeedOutput,
+            status: Status::NeedOutput,
         }
     }
 
@@ -102,7 +105,7 @@ impl<R> DecoderReader<R> {
 
 impl<R: BufRead> Read for DecoderReader<R> {
     fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
-        if output.is_empty() || self.status == DecodeStatus::Done {
+        if output.is_empty() || self.status == Status::Done {
             return Ok(0);
         }
         if let Some(error) = self.decoder.error {
@@ -112,7 +115,7 @@ impl<R: BufRead> Read for DecoderReader<R> {
         loop {
             // A pending copy can complete the stream without another byte.
             // Calling fill_buf first could block on an open connection.
-            let draining = self.status == DecodeStatus::NeedOutput;
+            let draining = self.status == Status::NeedOutput;
             let progress = if draining {
                 self.decoder.process(&[], output)
             } else {
@@ -134,15 +137,15 @@ impl<R: BufRead> Read for DecoderReader<R> {
             }
 
             match progress.status {
-                DecodeStatus::Done => return Ok(0),
-                DecodeStatus::NeedInput => {
+                Status::Done => return Ok(0),
+                Status::NeedInput => {
                     if !draining && progress.consumed == 0 {
                         return Err(io::Error::other(
                             "Brotli decoder made no progress while requesting input",
                         ));
                     }
                 }
-                DecodeStatus::NeedOutput => {
+                Status::NeedOutput => {
                     return Err(io::Error::other(
                         "Brotli decoder made no progress with non-empty output buffer",
                     ));

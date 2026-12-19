@@ -1,4 +1,5 @@
-use super::decoder::{Decoder, ProcessStatus};
+use super::decoder::Decoder;
+use crate::Status;
 use std::io::Read;
 
 fn compress_reference(input: &[u8], quality: u32, lgwin: u32) -> Vec<u8> {
@@ -22,14 +23,14 @@ fn decode_stream(input: &[u8]) -> Vec<u8> {
         decoded.extend_from_slice(&output[..result.produced]);
 
         match result.status {
-            ProcessStatus::NeedInput => {
+            Status::NeedInput => {
                 assert!(
                     input_offset < input.len(),
                     "valid reference stream requested input after consuming all input"
                 );
             }
-            ProcessStatus::NeedOutput => {}
-            ProcessStatus::Done => {
+            Status::NeedOutput => {}
+            Status::Done => {
                 assert_eq!(input_offset, input.len());
                 return decoded;
             }

@@ -2,9 +2,7 @@
 //! so the high-quality parsers and large windows don't dominate debug CI.
 use std::io::Read;
 
-use brutli::{
-    DecodeError, DecodeStatus, Decoder, EncoderMode, EncoderOptions, compress_with_options,
-};
+use brutli::{DecodeError, Decoder, EncoderMode, EncoderOptions, Status, compress_with_options};
 
 fn check_stream(encoded: &[u8], source: &[u8], input_chunk: usize, output_chunk: usize) {
     let mut decoder = Decoder::with_output_limit(source.len());
@@ -28,9 +26,9 @@ fn check_stream(encoded: &[u8], source: &[u8], input_chunk: usize, output_chunk:
         produced += progress.produced;
         assert_eq!(decoder.total_output(), produced);
         match progress.status {
-            DecodeStatus::NeedInput => assert_eq!(consumed, end),
-            DecodeStatus::NeedOutput => assert_eq!(progress.produced, output_chunk),
-            DecodeStatus::Done => break,
+            Status::NeedInput => assert_eq!(consumed, end),
+            Status::NeedOutput => assert_eq!(progress.produced, output_chunk),
+            Status::Done => break,
         }
         assert!(progress.consumed + progress.produced > 0);
     }
@@ -76,9 +74,12 @@ fn all_qualities_windows_and_modes() {
                 );
                 assert_eq!(&decoded[..info.decoded_size], source, "{options:?}");
                 decoded.fill(0);
-                let mut limited = Decoder::with_limits(Some(source.len()), window_bits);
+                let mut limited = Decoder::with_limits(brutli::DecoderLimits {
+                    max_output_size: source.len(),
+                    max_window_bits: window_bits,
+                });
                 let progress = limited.process(&encoded, &mut decoded).unwrap();
-                assert_eq!(progress.status, DecodeStatus::Done);
+                assert_eq!(progress.status, Status::Done);
                 assert_eq!(progress.consumed, encoded.len());
                 assert_eq!(&decoded[..progress.produced], source);
                 let mut narrow = Decoder::with_max_window_bits(window_bits - 1);
@@ -90,7 +91,10 @@ fn all_qualities_windows_and_modes() {
                     }),
                     "{options:?}"
                 );
-                let mut short = Decoder::with_limits(Some(source.len() - 1), window_bits);
+                let mut short = Decoder::with_limits(brutli::DecoderLimits {
+                    max_output_size: source.len() - 1,
+                    max_window_bits: window_bits,
+                });
                 let error = DecodeError::OutputLimitExceeded {
                     limit: source.len() - 1,
                 };

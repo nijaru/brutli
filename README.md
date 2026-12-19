@@ -34,12 +34,17 @@ For incremental decoding, `Decoder` exposes output/window limits and explicit
 ```rust
 use brutli::Decoder;
 
-let mut decoder = Decoder::with_limits(Some(16 * 1024 * 1024), 22);
+let limits = brutli::DecoderLimits {
+    max_output_size: 16 * 1024 * 1024,
+    max_window_bits: 22,
+};
+let mut decoder = Decoder::with_limits(limits);
 let mut output = [0_u8; 8192];
 let progress = decoder.process(&compressed, &mut output)?;
 ```
 
-Advance by `progress.consumed` and use only `output[..progress.produced]`.
+Use `brutli::decompress_with_limits(&compressed, limits)` to apply the same
+limits in a one-shot call. For streaming, advance by `progress.consumed` and use only `output[..progress.produced]`.
 Supply more input on `NeedInput` and a fresh output slice on `NeedOutput`.
 After supplying all input, call `finish` until `Done` unless `process`
 already returned `Done`. Decode errors are terminal.
@@ -50,7 +55,7 @@ end of the first Brotli stream and preserves buffered trailing bytes:
 ```rust
 use std::io::{Cursor, Read};
 
-let decoder = brutli::Decoder::with_limits(Some(16 * 1024 * 1024), 22);
+let decoder = brutli::Decoder::with_limits(limits);
 let mut reader = brutli::DecoderReader::with_decoder(Cursor::new(&compressed), decoder);
 let mut decoded = Vec::new();
 reader.read_to_end(&mut decoded)?;
@@ -92,12 +97,15 @@ let compressed = compress_with_options(
 )?;
 ```
 
-For streaming, `Encoder::process` consumes the full input slice and buffers
-encoded bytes that don't fit in the output slice. Use small input chunks and
-drain pending output with empty input on `NeedOutput` to limit buffering.
-The first `finish` closes input, even if output is still queued. Keep calling
-`finish` until it returns `Done`. The encoder accepts qualities
-`0..=11` and window bits `10..=24`.
+Both `Encoder::process` and `Decoder::process` return progress counts and a
+`Status` (decoding can also return an error). **Input may be partially
+consumed.** On `NeedOutput`, pass the unconsumed suffix again with fresh
+output space. The encoder drains queued bytes before accepting another
+chunk, so a slow consumer doesn't queue the entire stream.
+
+Once all input has been consumed, call `finish` until it returns `Done`.
+The first encoder `finish` closes input, even if output is still queued.
+The encoder accepts qualities `0..=11` and window bits `10..=24`.
 
 Qualities 0 and 1 use independent match searches per fragment. Qualities
 2–9 use greedy parsing; qualities 6–9 widen the match search and

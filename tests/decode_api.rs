@@ -1,4 +1,4 @@
-use brutli::{DecodeError, DecodeStatus, Decoder, compress, decompress};
+use brutli::{DecodeError, Decoder, Status, compress, decompress};
 
 const COMPRESSED: &[u8] = &[
     0xe2, 0x0e, 0x00, 0x80, 0xc0, 0x0e, 0xd8, 0xdc, 0x65, 0x2e, 0x44, 0x6c, 0x71, 0x60, 0xdd, 0x31,
@@ -23,9 +23,9 @@ fn incremental_api_resumes_across_small_output_buffers() {
         decoded.extend_from_slice(&output[..progress.produced]);
 
         match progress.status {
-            DecodeStatus::NeedInput => panic!("complete reference stream unexpectedly needs input"),
-            DecodeStatus::NeedOutput => {}
-            DecodeStatus::Done => {
+            Status::NeedInput => panic!("complete reference stream unexpectedly needs input"),
+            Status::NeedOutput => {}
+            Status::Done => {
                 assert_eq!(input_offset, COMPRESSED.len());
                 assert_eq!(decoder.total_output(), expected().len());
                 assert_eq!(decoded, expected());
@@ -55,13 +55,13 @@ fn lookahead_preserves_the_next_stream_across_input_and_output_splits() {
                 assert!(offset <= COMPRESSED.len());
                 output.extend_from_slice(&buf[..step.produced]);
                 match step.status {
-                    DecodeStatus::NeedInput => {
+                    Status::NeedInput => {
                         assert_eq!(offset, end);
                         assert!(end < joined.len());
                         end = joined.len();
                     }
-                    DecodeStatus::NeedOutput => assert_eq!(step.produced, chunk),
-                    DecodeStatus::Done => break,
+                    Status::NeedOutput => assert_eq!(step.produced, chunk),
+                    Status::Done => break,
                 }
                 assert!(output.len() <= 120);
             }
@@ -119,9 +119,9 @@ fn bulk_and_incremental_decoding_preserve_both_buffer_suffixes() {
             assert!(output[step.produced..].iter().all(|&byte| byte == 0xa5));
             produced += step.produced;
             match step.status {
-                DecodeStatus::Done => break,
-                DecodeStatus::NeedInput => assert_eq!(consumed, stop),
-                DecodeStatus::NeedOutput => assert_eq!(step.produced, write),
+                Status::Done => break,
+                Status::NeedInput => assert_eq!(consumed, stop),
+                Status::NeedOutput => assert_eq!(step.produced, write),
             }
         }
         assert_eq!((consumed, produced), (end, source.len()));
@@ -148,6 +148,47 @@ fn one_shot_decode_is_strict_and_bounded() {
         decompress(&with_trailing, expected().len()),
         Err(DecodeError::TrailingData { remaining: 1 })
     );
+}
+
+#[test]
+fn one_shot_and_streaming_share_resource_limits() {
+    use brutli::{DecoderLimits, decompress_with_limits};
+
+    let source = expected();
+    let encoded = compress(&source);
+    let limits = DecoderLimits {
+        max_output_size: source.len(),
+        max_window_bits: 22,
+    };
+    assert_eq!(decompress_with_limits(&encoded, limits).unwrap(), source);
+    for (limits, error) in [
+        (
+            DecoderLimits {
+                max_window_bits: 21,
+                ..limits
+            },
+            DecodeError::WindowLimitExceeded {
+                window_bits: 22,
+                max_window_bits: 21,
+            },
+        ),
+        (
+            DecoderLimits {
+                max_output_size: source.len() - 1,
+                ..limits
+            },
+            DecodeError::OutputLimitExceeded {
+                limit: source.len() - 1,
+            },
+        ),
+    ] {
+        assert_eq!(decompress_with_limits(&encoded, limits), Err(error));
+        let mut decoder = Decoder::with_limits(limits);
+        assert_eq!(
+            decoder.process(&encoded, &mut vec![0; source.len()]),
+            Err(error)
+        );
+    }
 }
 
 #[test]
@@ -180,9 +221,9 @@ fn exact_output_limit_distinguishes_done_from_overflow() {
         produced += progress.produced;
 
         match progress.status {
-            DecodeStatus::Done => break,
-            DecodeStatus::NeedOutput => assert!(produced < output.len()),
-            DecodeStatus::NeedInput => assert_eq!(input_offset, compressed.len()),
+            Status::Done => break,
+            Status::NeedOutput => assert!(produced < output.len()),
+            Status::NeedInput => assert_eq!(input_offset, compressed.len()),
         }
     }
 
@@ -212,7 +253,7 @@ fn finish_reports_truncated_input() {
     let progress = decoder
         .process(&COMPRESSED[..COMPRESSED.len() - 1], &mut output)
         .unwrap();
-    assert_eq!(progress.status, DecodeStatus::NeedInput);
+    assert_eq!(progress.status, Status::NeedInput);
 
     assert_eq!(decoder.finish(&mut output), Err(DecodeError::UnexpectedEof));
     assert_terminal_error(&mut decoder, COMPRESSED, DecodeError::UnexpectedEof);

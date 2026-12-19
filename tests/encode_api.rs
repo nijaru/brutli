@@ -243,9 +243,9 @@ fn incremental_encoder_matches_one_shot_output() {
                 consumed += progress.consumed;
                 output.extend_from_slice(&buffer[..progress.produced]);
                 match progress.status {
-                    brutli::EncodeStatus::NeedOutput => continue,
-                    brutli::EncodeStatus::NeedInput => break,
-                    brutli::EncodeStatus::Done => panic!("process must not finish the stream"),
+                    brutli::Status::NeedOutput => continue,
+                    brutli::Status::NeedInput => break,
+                    brutli::Status::Done => panic!("process must not finish the stream"),
                 }
             }
             assert_eq!(consumed, chunk.len());
@@ -255,9 +255,9 @@ fn incremental_encoder_matches_one_shot_output() {
             let progress = encoder.finish(&mut buffer);
             output.extend_from_slice(&buffer[..progress.produced]);
             match progress.status {
-                brutli::EncodeStatus::Done => break,
-                brutli::EncodeStatus::NeedOutput => continue,
-                brutli::EncodeStatus::NeedInput => unreachable!("finish needs no input"),
+                brutli::Status::Done => break,
+                brutli::Status::NeedOutput => continue,
+                brutli::Status::NeedInput => unreachable!("finish needs no input"),
             }
         }
 
@@ -285,7 +285,7 @@ fn incremental_encoder_drains_large_streams_incrementally() {
     loop {
         let progress = encoder.finish(&mut buffer);
         output.extend_from_slice(&buffer[..progress.produced]);
-        if matches!(progress.status, brutli::EncodeStatus::Done) {
+        if matches!(progress.status, brutli::Status::Done) {
             break;
         }
     }
@@ -297,14 +297,57 @@ fn incremental_encoder_drains_large_streams_incrementally() {
 }
 
 #[test]
+fn encoder_stops_accepting_input_while_output_is_queued() {
+    use brutli::{Encoder, EncoderOptions, Status};
+
+    for quality in [0, 1] {
+        let options = EncoderOptions {
+            quality,
+            window_bits: 10,
+            ..Default::default()
+        };
+        let input = b"repeated input spanning many fragments".repeat(500);
+        let mut encoder = Encoder::with_options(options).unwrap();
+        let first = encoder.process(&input, &mut []);
+        assert_eq!(first.status, Status::NeedOutput);
+        assert!(first.consumed > 0 && first.consumed < input.len());
+        let mut remaining = &input[first.consumed..];
+        let stalled = encoder.process(remaining, &mut []);
+        assert_eq!(stalled.status, Status::NeedOutput);
+        assert_eq!((stalled.consumed, stalled.produced), (0, 0));
+
+        let mut bytes = Vec::new();
+        let mut buffer = [0; 7];
+        while !remaining.is_empty() {
+            let p = encoder.process(remaining, &mut buffer);
+            assert!(p.consumed + p.produced > 0);
+            remaining = &remaining[p.consumed..];
+            bytes.extend_from_slice(&buffer[..p.produced]);
+        }
+        loop {
+            let p = encoder.finish(&mut buffer);
+            bytes.extend_from_slice(&buffer[..p.produced]);
+            if p.status == Status::Done {
+                break;
+            }
+            assert_eq!(p.produced, buffer.len());
+        }
+        assert_eq!(
+            bytes,
+            brutli::compress_with_options(&input, options).unwrap()
+        );
+    }
+}
+
+#[test]
 fn process_after_finish_drains_before_reporting_done() {
-    use brutli::{EncodeStatus, Encoder};
+    use brutli::{Encoder, Status};
 
     let input = b"a stream with more than one byte of output";
     let expected = brutli::compress(input);
     let mut encoder = Encoder::new();
     assert_eq!(encoder.process(input, &mut []).consumed, input.len());
-    assert_eq!(encoder.finish(&mut []).status, EncodeStatus::NeedOutput);
+    assert_eq!(encoder.finish(&mut []).status, Status::NeedOutput);
 
     for (index, &expected_byte) in expected.iter().enumerate() {
         let mut byte = [0];
@@ -316,9 +359,9 @@ fn process_after_finish_drains_before_reporting_done() {
         assert_eq!(
             progress.status,
             if last {
-                EncodeStatus::Done
+                Status::Done
             } else {
-                EncodeStatus::NeedOutput
+                Status::NeedOutput
             }
         );
     }
@@ -330,14 +373,14 @@ fn incremental_encoder_rejects_input_after_done() {
     let mut buffer = [0_u8; 32];
     loop {
         let progress = encoder.finish(&mut buffer);
-        if matches!(progress.status, brutli::EncodeStatus::Done) {
+        if matches!(progress.status, brutli::Status::Done) {
             break;
         }
     }
 
     let progress = encoder.process(b"too late", &mut buffer);
     assert_eq!(progress.consumed, 0);
-    assert!(matches!(progress.status, brutli::EncodeStatus::Done));
+    assert!(matches!(progress.status, brutli::Status::Done));
 }
 
 #[test]
@@ -358,14 +401,14 @@ fn incremental_encoder_accepts_explicit_options() {
         let progress = encoder.process(&source[consumed..], &mut buffer);
         consumed += progress.consumed;
         output.extend_from_slice(&buffer[..progress.produced]);
-        if matches!(progress.status, brutli::EncodeStatus::NeedInput) {
+        if matches!(progress.status, brutli::Status::NeedInput) {
             break;
         }
     }
     loop {
         let progress = encoder.finish(&mut buffer);
         output.extend_from_slice(&buffer[..progress.produced]);
-        if matches!(progress.status, brutli::EncodeStatus::Done) {
+        if matches!(progress.status, brutli::Status::Done) {
             break;
         }
     }
@@ -423,7 +466,7 @@ fn incremental_encoder_round_trips_literal_heavy_input() {
         loop {
             let progress = encoder.finish(&mut buffer);
             streamed.extend_from_slice(&buffer[..progress.produced]);
-            if matches!(progress.status, brutli::EncodeStatus::Done) {
+            if matches!(progress.status, brutli::Status::Done) {
                 break;
             }
         }
@@ -481,7 +524,7 @@ fn quality_two_templated_input_uses_fragment_candidate() {
     loop {
         let progress = encoder.finish(&mut buffer);
         streamed.extend_from_slice(&buffer[..progress.produced]);
-        if matches!(progress.status, brutli::EncodeStatus::Done) {
+        if matches!(progress.status, brutli::Status::Done) {
             break;
         }
     }

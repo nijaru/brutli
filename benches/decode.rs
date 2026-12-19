@@ -1,7 +1,7 @@
 use std::io::Read;
 use std::sync::LazyLock;
 
-use brutli::DecodeStatus;
+use brutli::Status;
 use divan::counter::BytesCount;
 
 #[cfg(feature = "current-google-reference")]
@@ -150,15 +150,15 @@ fn brutli_decode_into_chunked(input: &[u8], output: &mut [u8], max_chunk: usize)
         output_offset += progress.produced;
 
         match progress.status {
-            DecodeStatus::Done => {
+            Status::Done => {
                 assert_eq!(input_offset, input.len());
                 return output_offset;
             }
-            DecodeStatus::NeedInput => {
+            Status::NeedInput => {
                 assert_eq!(input_offset, input.len());
                 finishing = true;
             }
-            DecodeStatus::NeedOutput => {
+            Status::NeedOutput => {
                 assert!(
                     output_offset < output.len(),
                     "direct-slice output buffer exhausted"

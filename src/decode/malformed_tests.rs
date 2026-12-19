@@ -1,5 +1,5 @@
-use super::decoder::{Decoder as CoreDecoder, ProcessStatus};
-use crate::{DecodeError, DecodeStatus, Decoder};
+use super::decoder::Decoder as CoreDecoder;
+use crate::{DecodeError, Decoder, Status};
 
 const REPETITIVE_STREAM: &[u8] = &[
     0xe2, 0x0e, 0x00, 0x80, 0xc0, 0x0e, 0xd8, 0xdc, 0x65, 0x2e, 0x44, 0x6c, 0x71, 0x60, 0xdd, 0x31,
@@ -38,9 +38,9 @@ fn drive_bounded(input: &[u8]) {
         }
 
         match result.status {
-            ProcessStatus::Done => return,
-            ProcessStatus::NeedInput if input_offset == input.len() => return,
-            ProcessStatus::NeedInput | ProcessStatus::NeedOutput => {
+            Status::Done => return,
+            Status::NeedInput if input_offset == input.len() => return,
+            Status::NeedInput | Status::NeedOutput => {
                 assert!(
                     result.consumed != 0 || result.produced != 0,
                     "decoder stalled with input remaining"
@@ -99,7 +99,7 @@ fn rejects_invalid_single_type_block_switch_without_panicking() {
                         produced <= 32 * 1024 * 1024,
                         "invalid stream produced {produced} bytes before failing"
                     );
-                    if progress.status == DecodeStatus::Done {
+                    if progress.status == Status::Done {
                         break;
                     }
                 }
@@ -141,7 +141,7 @@ fn output_limit_bounds_invalid_single_type_block_switch_work() {
                     progress.consumed != 0 || progress.produced != 0,
                     "decoder stalled"
                 );
-                if progress.status == DecodeStatus::Done {
+                if progress.status == Status::Done {
                     panic!("decoder accepted an invalid block switch");
                 }
             }

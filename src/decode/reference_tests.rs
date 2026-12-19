@@ -1,11 +1,12 @@
-use super::decoder::{Decoder, ProcessStatus};
+use super::decoder::Decoder;
+use crate::Status;
 
 fn decode_exact(input: &[u8], expected_len: usize) -> Vec<u8> {
     let mut decoder = Decoder::default();
     let mut output = vec![0; expected_len];
     let result = decoder.process(input, &mut output).unwrap();
 
-    assert_eq!(result.status, ProcessStatus::Done);
+    assert_eq!(result.status, Status::Done);
     assert_eq!(result.consumed, input.len());
     assert_eq!(result.produced, expected_len);
     output
@@ -26,12 +27,12 @@ fn decode_byte_at_a_time(input: &[u8]) -> Vec<u8> {
         decoded.extend_from_slice(&output[..result.produced]);
 
         match result.status {
-            ProcessStatus::NeedInput => {
+            Status::NeedInput => {
                 assert_eq!(input_offset, input_end);
                 assert!(input_offset < input.len());
             }
-            ProcessStatus::NeedOutput => {}
-            ProcessStatus::Done => {
+            Status::NeedOutput => {}
+            Status::Done => {
                 assert_eq!(input_offset, input.len());
                 return decoded;
             }

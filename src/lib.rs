@@ -15,26 +15,27 @@ mod reader;
 
 pub use reader::DecoderReader;
 
-/// The resource the decoder needs next, or completion of the stream.
+/// What an incremental encoder or decoder needs next.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DecodeStatus {
-    /// More compressed input is required.
+pub enum Status {
+    /// All supplied input was consumed. Supply more or call `finish` at EOF.
     NeedInput,
-    /// More output space is required.
+    /// Supply more output space and resubmit any unconsumed input.
     NeedOutput,
-    /// The Brotli stream is complete.
+    /// The stream is complete. A decoder may leave trailing input unconsumed.
     Done,
 }
 
-/// Progress made by one incremental decoder call.
+/// Progress made by one incremental codec call.
+#[must_use = "advance the input and output slices by the reported counts"]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct DecodeProgress {
+pub struct Progress {
     /// Number of bytes consumed from the supplied input slice.
     pub consumed: usize,
     /// Number of bytes written to the supplied output slice.
     pub produced: usize,
-    /// What the decoder needs next.
-    pub status: DecodeStatus,
+    /// What the codec needs next.
+    pub status: Status,
 }
 
 /// Errors reported while decoding a Brotli stream.
@@ -100,6 +101,19 @@ impl fmt::Display for DecodeError {
 
 impl std::error::Error for DecodeError {}
 
+/// Resource limits shared by one-shot and incremental decompression.
+///
+/// The output limit counts bytes across the entire stream. Neither field
+/// bounds total process memory, compressed input size or CPU time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DecoderLimits {
+    /// Maximum number of decoded bytes, including zero for empty streams only.
+    pub max_output_size: usize,
+    /// Largest accepted RFC 7932 window exponent. Values below 10 reject
+    /// every stream; 24 or greater accepts all standard windows.
+    pub max_window_bits: u8,
+}
+
 /// Incremental RFC 7932 Brotli decoder.
 ///
 /// `Decoder` retains only decoding state between calls. It never stores
@@ -124,7 +138,10 @@ impl Decoder {
     /// Creates a decoder that rejects streams producing more than `limit` bytes.
     #[must_use]
     pub fn with_output_limit(limit: usize) -> Self {
-        Self::with_limits(Some(limit), 24)
+        Self::with_limits(DecoderLimits {
+            max_output_size: limit,
+            max_window_bits: 24,
+        })
     }
 
     /// Creates a decoder that rejects streams whose `WBITS` exceeds `max_window_bits`.
@@ -134,20 +151,20 @@ impl Decoder {
     /// every valid RFC 7932 stream.
     #[must_use]
     pub fn with_max_window_bits(max_window_bits: u8) -> Self {
-        Self::with_limits(None, max_window_bits)
-    }
-
-    /// Creates a decoder with explicit output and window limits.
-    ///
-    /// `max_output_size = None` leaves decoded output unbounded. RFC 7932 uses
-    /// `WBITS` values from 10 through 24.
-    #[must_use]
-    pub fn with_limits(max_output_size: Option<usize>, max_window_bits: u8) -> Self {
         Self {
             core: decode::CoreDecoder::with_max_window_bits(max_window_bits),
-            output_limit: max_output_size,
+            output_limit: None,
             total_output: 0,
             error: None,
+        }
+    }
+
+    /// Applies the same limits as [`decompress_with_limits`].
+    #[must_use]
+    pub fn with_limits(limits: DecoderLimits) -> Self {
+        Self {
+            output_limit: Some(limits.max_output_size),
+            ..Self::with_max_window_bits(limits.max_window_bits)
         }
     }
 
@@ -163,11 +180,7 @@ impl Decoder {
     /// `NeedOutput` result means the output slice was exhausted. Advance the
     /// corresponding slice by `consumed` or `produced` before calling again.
     /// Discard any output from a failing call; no progress is returned on error.
-    pub fn process(
-        &mut self,
-        input: &[u8],
-        output: &mut [u8],
-    ) -> Result<DecodeProgress, DecodeError> {
+    pub fn process(&mut self, input: &[u8], output: &mut [u8]) -> Result<Progress, DecodeError> {
         self.process_inner(input, output, false)
     }
 
@@ -177,7 +190,7 @@ impl Decoder {
     /// has been supplied. If the decoder still requires compressed input,
     /// `UnexpectedEof` is returned. If output fills first, call `finish` again
     /// with additional output space.
-    pub fn finish(&mut self, output: &mut [u8]) -> Result<DecodeProgress, DecodeError> {
+    pub fn finish(&mut self, output: &mut [u8]) -> Result<Progress, DecodeError> {
         self.process_inner(&[], output, true)
     }
 
@@ -186,7 +199,7 @@ impl Decoder {
         input: &[u8],
         output: &mut [u8],
         end_of_input: bool,
-    ) -> Result<DecodeProgress, DecodeError> {
+    ) -> Result<Progress, DecodeError> {
         if let Some(error) = self.error {
             return Err(error);
         }
@@ -203,7 +216,7 @@ impl Decoder {
         input: &[u8],
         output: &mut [u8],
         end_of_input: bool,
-    ) -> Result<DecodeProgress, DecodeError> {
+    ) -> Result<Progress, DecodeError> {
         let allowed_output = match self.output_limit {
             Some(limit) => output.len().min(limit.saturating_sub(self.total_output)),
             None => output.len(),
@@ -219,27 +232,15 @@ impl Decoder {
             .checked_add(progress.produced)
             .ok_or(DecodeError::OutputSizeOverflow)?;
 
-        let status = match progress.status {
-            decode::CoreStatus::NeedInput if end_of_input => {
-                return Err(DecodeError::UnexpectedEof);
+        match progress.status {
+            Status::NeedInput if end_of_input => Err(DecodeError::UnexpectedEof),
+            Status::NeedOutput if self.output_limit == Some(self.total_output) => {
+                Err(DecodeError::OutputLimitExceeded {
+                    limit: self.total_output,
+                })
             }
-            decode::CoreStatus::NeedInput => DecodeStatus::NeedInput,
-            decode::CoreStatus::NeedOutput => {
-                if let Some(limit) = self.output_limit
-                    && self.total_output >= limit
-                {
-                    return Err(DecodeError::OutputLimitExceeded { limit });
-                }
-                DecodeStatus::NeedOutput
-            }
-            decode::CoreStatus::Done => DecodeStatus::Done,
-        };
-
-        Ok(DecodeProgress {
-            consumed: progress.consumed,
-            produced: progress.produced,
-            status,
-        })
+            _ => Ok(progress),
+        }
     }
 }
 
@@ -275,30 +276,6 @@ impl Default for EncoderOptions {
     }
 }
 
-/// The resource the incremental encoder needs next, or completion of the
-/// stream.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum EncodeStatus {
-    /// More uncompressed input is required. All previously supplied input has
-    /// been consumed.
-    NeedInput,
-    /// More output space is required to drain already-encoded bytes.
-    NeedOutput,
-    /// The Brotli stream is complete; the encoder accepts no further input.
-    Done,
-}
-
-/// Progress made by one incremental encoder call.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct EncodeProgress {
-    /// Number of bytes consumed from the supplied input slice.
-    pub consumed: usize,
-    /// Number of bytes written to the supplied output slice.
-    pub produced: usize,
-    /// What the encoder needs next.
-    pub status: EncodeStatus,
-}
-
 /// Incremental RFC 7932 Brotli encoder.
 ///
 /// `Encoder` retains only encoding state between calls. It never stores
@@ -330,15 +307,40 @@ impl Encoder {
 
     /// Consumes uncompressed input and writes compressed bytes into `output`.
     ///
-    /// Before [`Self::finish`], each call consumes all supplied input. On
-    /// [`EncodeStatus::NeedOutput`], call again with empty input to drain
-    /// queued bytes without buffering more data. [`EncodeStatus::NeedInput`]
-    /// means the encoder needs more input or a call to [`Self::finish`].
+    /// Advance input by [`Progress::consumed`] and use only the first
+    /// [`Progress::produced`] bytes of output. On [`Status::NeedOutput`],
+    /// call again with the remaining input and fresh output space. The
+    /// encoder drains queued bytes before accepting the next chunk.
+    /// Call [`Self::finish`] only after all input has been consumed.
     ///
     /// After the first call to [`Self::finish`], `process` consumes no input
-    /// and only drains queued bytes. It returns [`EncodeStatus::Done`] when
+    /// and only drains queued bytes. It returns [`Status::Done`] when
     /// no output remains.
-    pub fn process(&mut self, input: &[u8], output: &mut [u8]) -> EncodeProgress {
+    ///
+    /// ```
+    /// use brutli::{Encoder, Status};
+    ///
+    /// let source = b"one message, small output buffer";
+    /// let mut remaining = source.as_slice();
+    /// let mut encoder = Encoder::new();
+    /// let mut encoded = Vec::new();
+    /// let mut buffer = [0; 8];
+    /// loop {
+    ///     let progress = if remaining.is_empty() {
+    ///         encoder.finish(&mut buffer)
+    ///     } else {
+    ///         encoder.process(remaining, &mut buffer)
+    ///     };
+    ///     remaining = &remaining[progress.consumed..];
+    ///     encoded.extend_from_slice(&buffer[..progress.produced]);
+    ///     if progress.status == Status::Done {
+    ///         break;
+    ///     }
+    /// }
+    /// assert_eq!(brutli::decompress(&encoded, source.len())?, source);
+    /// # Ok::<(), brutli::DecodeError>(())
+    /// ```
+    pub fn process(&mut self, input: &[u8], output: &mut [u8]) -> Progress {
         self.core.process(input, output)
     }
 
@@ -348,7 +350,7 @@ impl Encoder {
     ///
     /// If output fills first, call `finish` again with additional output
     /// space. No further input is accepted, even while output is pending.
-    pub fn finish(&mut self, output: &mut [u8]) -> EncodeProgress {
+    pub fn finish(&mut self, output: &mut [u8]) -> Progress {
         self.core.finish(output)
     }
 }
@@ -447,7 +449,30 @@ pub fn compress_with_quality(input: &[u8], quality: u8) -> Result<Vec<u8>, Encod
 /// The helper is strict: trailing bytes after the first Brotli stream are
 /// rejected, and decoded output is capped at `max_output_size`.
 pub fn decompress(input: &[u8], max_output_size: usize) -> Result<Vec<u8>, DecodeError> {
-    let mut decoder = Decoder::with_output_limit(max_output_size);
+    decompress_with_limits(
+        input,
+        DecoderLimits {
+            max_output_size,
+            max_window_bits: 24,
+        },
+    )
+}
+
+/// Decompresses exactly one stream with explicit output and window limits.
+///
+/// Like [`decompress`], this rejects trailing data. For framed streams use
+/// [`Decoder::with_limits`] to keep the unconsumed bytes.
+///
+/// ```
+/// use brutli::{DecoderLimits, compress, decompress_with_limits};
+///
+/// let limits = DecoderLimits { max_output_size: 1024, max_window_bits: 22 };
+/// let decoded = decompress_with_limits(&compress(b"example"), limits)?;
+/// assert_eq!(decoded, b"example");
+/// # Ok::<(), brutli::DecodeError>(())
+/// ```
+pub fn decompress_with_limits(input: &[u8], limits: DecoderLimits) -> Result<Vec<u8>, DecodeError> {
+    let mut decoder = Decoder::with_limits(limits);
     let mut input_offset = 0;
     let mut output = Vec::new();
     let mut finishing = false;
@@ -471,14 +496,14 @@ pub fn decompress(input: &[u8], max_output_size: usize) -> Result<Vec<u8>, Decod
         output.extend_from_slice(&buffer[..progress.produced]);
 
         match progress.status {
-            DecodeStatus::NeedOutput => {}
-            DecodeStatus::NeedInput => {
+            Status::NeedOutput => {}
+            Status::NeedInput => {
                 if input_offset != input.len() {
                     return Err(DecodeError::InvalidCompressedData);
                 }
                 finishing = true;
             }
-            DecodeStatus::Done => {
+            Status::Done => {
                 let remaining = input.len() - input_offset;
                 if remaining != 0 {
                     return Err(DecodeError::TrailingData { remaining });

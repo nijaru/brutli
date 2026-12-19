@@ -45,7 +45,7 @@ fn read_adapter_drains_the_last_copy_without_waiting_for_source_eof() {
     let mut prefix = [0; 32];
     let progress = decoder.process(COMPRESSED, &mut prefix).unwrap();
     assert_eq!(progress.consumed, COMPRESSED.len());
-    assert_eq!(progress.status, brutli::DecodeStatus::NeedOutput);
+    assert_eq!(progress.status, brutli::Status::NeedOutput);
     let mut reader = DecoderReader::with_decoder(BufReader::new(OpenConnection), decoder);
     let mut decoded = prefix[..progress.produced].to_vec();
     reader.read_to_end(&mut decoded).unwrap();

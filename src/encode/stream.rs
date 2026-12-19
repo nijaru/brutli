@@ -7,7 +7,7 @@ use super::{
     EncoderConfig, MAX_META_BLOCK_SIZE, compress_with_config, write_final_empty_metablock,
     write_window_bits,
 };
-use crate::{EncodeProgress, EncodeStatus};
+use crate::{Progress, Status};
 
 /// Incremental encoder. Match history spans metablocks at qualities 2–11.
 /// Qualities 0 and 1 reset the hash table for each fragment but still carry
@@ -76,19 +76,22 @@ impl StreamEncoder {
         self.window.reserve_exact(target - self.window.len());
     }
 
-    /// Consumes input, emitting one chunk (metablock or fragment) each time
-    /// the cap is exceeded, and drains completed output bytes into `output`.
-    /// All supplied input is consumed in one call; output is the bounded
-    /// resource.
-    ///
-    /// After `finish`, only drain pending bytes without accepting more input.
-    pub(crate) fn process(&mut self, input: &[u8], output: &mut [u8]) -> EncodeProgress {
-        if self.finished {
-            return self.drain(output);
-        }
-        let mut remaining = input;
+    /// Drain each encoded chunk before accepting input for the next one.
+    pub(crate) fn process(&mut self, input: &[u8], output: &mut [u8]) -> Progress {
+        let mut consumed = 0;
+        let mut produced = 0;
+        loop {
+            let progress = self.drain(&mut output[produced..]);
+            produced += progress.produced;
+            if progress.status != Status::NeedInput || consumed == input.len() {
+                return Progress {
+                    consumed,
+                    produced,
+                    status: progress.status,
+                };
+            }
 
-        while !remaining.is_empty() {
+            let remaining = &input[consumed..];
             let pending = self.window.len() - self.flushed;
             // Fill to one byte past the chunk cap before emitting. A stream
             // that ends at or below the cap therefore reaches `finish` with
@@ -98,24 +101,18 @@ impl StreamEncoder {
             let fill = (self.chunk_cap() + 1 - pending).min(remaining.len());
             self.reserve_window(fill);
             self.window.extend_from_slice(&remaining[..fill]);
-            remaining = &remaining[fill..];
+            consumed += fill;
 
             if self.window.len() - self.flushed > self.chunk_cap() {
                 self.emit(false);
             }
-        }
-
-        let progress = self.drain(output);
-        EncodeProgress {
-            consumed: input.len(),
-            ..progress
         }
     }
 
     /// Emits the remaining input as final chunks, terminates the stream,
     /// and drains completed output bytes into `output`. Idempotent: further
     /// calls only drain.
-    pub(crate) fn finish(&mut self, output: &mut [u8]) -> EncodeProgress {
+    pub(crate) fn finish(&mut self, output: &mut [u8]) -> Progress {
         if !self.finished {
             if !self.started {
                 // No chunk filled, so the whole input is buffered below one
@@ -207,16 +204,16 @@ impl StreamEncoder {
 
     /// Copies queued output bytes into `output` and reports what the caller
     /// must supply next.
-    fn drain(&mut self, output: &mut [u8]) -> EncodeProgress {
+    fn drain(&mut self, output: &mut [u8]) -> Progress {
         let produced = self.writer.drain_bytes(output);
-        let status = if self.finished && self.writer.queued_bytes() == 0 {
-            EncodeStatus::Done
-        } else if self.writer.queued_bytes() > 0 {
-            EncodeStatus::NeedOutput
+        let status = if self.writer.queued_bytes() > 0 {
+            Status::NeedOutput
+        } else if self.finished {
+            Status::Done
         } else {
-            EncodeStatus::NeedInput
+            Status::NeedInput
         };
-        EncodeProgress {
+        Progress {
             consumed: 0,
             produced,
             status,
@@ -228,21 +225,21 @@ impl StreamEncoder {
 mod tests {
     use super::super::{DEFAULT_WINDOW_BITS, EncoderConfig, MAX_META_BLOCK_SIZE};
     use super::StreamEncoder;
-    use crate::{EncodeStatus, EncoderOptions, decompress};
+    use crate::{EncoderOptions, Status, decompress};
 
     fn default_config() -> EncoderConfig {
         EncoderConfig::new(DEFAULT_WINDOW_BITS, 5, crate::EncoderMode::Generic).unwrap()
     }
 
-    fn drive_to_completion(encoder: &mut StreamEncoder, output: &mut Vec<u8>) -> EncodeStatus {
+    fn drive_to_completion(encoder: &mut StreamEncoder, output: &mut Vec<u8>) -> Status {
         let mut chunk = [0_u8; 4096];
         loop {
             let progress = encoder.finish(&mut chunk);
             output.extend_from_slice(&chunk[..progress.produced]);
             match progress.status {
-                EncodeStatus::Done => return EncodeStatus::Done,
-                EncodeStatus::NeedOutput => continue,
-                EncodeStatus::NeedInput => unreachable!("finish never requests input"),
+                Status::Done => return Status::Done,
+                Status::NeedOutput => continue,
+                Status::NeedInput => unreachable!("finish never requests input"),
             }
         }
     }
@@ -259,9 +256,9 @@ mod tests {
                 consumed += progress.consumed;
                 output.extend_from_slice(&buffer[..progress.produced]);
                 match progress.status {
-                    EncodeStatus::NeedOutput => continue,
-                    EncodeStatus::NeedInput => break,
-                    EncodeStatus::Done => unreachable!("process never terminates the stream"),
+                    Status::NeedOutput => continue,
+                    Status::NeedInput => break,
+                    Status::Done => unreachable!("process never terminates the stream"),
                 }
             }
             debug_assert_eq!(consumed, chunk.len());
@@ -421,7 +418,7 @@ mod tests {
         loop {
             let progress = encoder.finish(&mut buffer);
             output.extend_from_slice(&buffer[..progress.produced]);
-            if matches!(progress.status, EncodeStatus::Done) {
+            if matches!(progress.status, Status::Done) {
                 break;
             }
         }
@@ -442,15 +439,15 @@ mod tests {
         let mut encoder = StreamEncoder::new(default_config());
         let mut output = Vec::new();
         let status = drive_to_completion(&mut encoder, &mut output);
-        assert_eq!(status, EncodeStatus::Done);
+        assert_eq!(status, Status::Done);
 
         // Late input is not consumed; the encoder keeps reporting Done.
         let mut buffer = [0_u8; 16];
         let progress = encoder.process(b"late bytes", &mut buffer);
         assert_eq!(progress.consumed, 0);
-        assert_eq!(progress.status, EncodeStatus::Done);
+        assert_eq!(progress.status, Status::Done);
         let again = encoder.finish(&mut buffer);
-        assert_eq!(again.status, EncodeStatus::Done);
+        assert_eq!(again.status, Status::Done);
     }
 
     #[test]

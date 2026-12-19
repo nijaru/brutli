@@ -2,7 +2,7 @@
 //! cargo test --release --test valid_campaign -- --ignored --nocapture.
 use std::io::{BufReader, Cursor, Read};
 
-use brutli::{Decoder, DecoderReader, EncodeStatus, Encoder, EncoderMode, EncoderOptions};
+use brutli::{Decoder, DecoderReader, Encoder, EncoderMode, EncoderOptions, Status};
 
 fn source(i: usize, opts: EncoderOptions, rand: &mut impl FnMut(usize) -> usize) -> Vec<u8> {
     let text = include_bytes!("../benches/fixtures/real/pg11-images.html");
@@ -44,17 +44,21 @@ fn encode(src: &[u8], opts: EncoderOptions, rand: &mut impl FnMut(usize) -> usiz
     let mut enc = Encoder::with_options(opts).unwrap();
     let mut data = vec![];
     let mut buf = [0; 4096];
-    for chunk in src.chunks(1 + rand(2048)) {
-        let size = rand(buf.len());
-        let p = enc.process(chunk, &mut buf[..size]);
-        assert_eq!(p.consumed, chunk.len());
-        data.extend_from_slice(&buf[..p.produced]);
+    for mut chunk in src.chunks(1 + rand(2048)) {
+        let mut size = rand(buf.len());
+        while !chunk.is_empty() {
+            let p = enc.process(chunk, &mut buf[..size]);
+            assert!(size == 0 || p.consumed + p.produced > 0);
+            data.extend_from_slice(&buf[..p.produced]);
+            chunk = &chunk[p.consumed..];
+            size = buf.len();
+        }
     }
     loop {
         let size = 1 + rand(4095);
         let p = enc.finish(&mut buf[..size]);
         data.extend_from_slice(&buf[..p.produced]);
-        if p.status == EncodeStatus::Done {
+        if p.status == Status::Done {
             break;
         }
         assert!(p.produced > 0);
@@ -71,8 +75,13 @@ fn check_reader(
     let mut buf = [0; 2048];
     data.extend_from_slice(b"next frame");
     let inner = BufReader::with_capacity(1 + rand(1024), Cursor::new(data));
-    let mut r =
-        DecoderReader::with_decoder(inner, Decoder::with_limits(Some(src.len()), window_bits));
+    let mut r = DecoderReader::with_decoder(
+        inner,
+        Decoder::with_limits(brutli::DecoderLimits {
+            max_output_size: src.len(),
+            max_window_bits: window_bits,
+        }),
+    );
     let mut pos = 0;
     loop {
         let len = 1 + rand(2048);

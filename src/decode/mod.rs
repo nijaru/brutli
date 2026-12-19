@@ -32,8 +32,6 @@ mod var_len_uint8;
 
 const RFC7932_MAX_WINDOW_BITS: u8 = 24;
 
-pub(crate) use decoder::{ProcessResult as CoreProgress, ProcessStatus as CoreStatus};
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CoreError {
     InvalidStreamHeader,
@@ -68,7 +66,7 @@ impl CoreDecoder {
         &mut self,
         input: &[u8],
         output: &mut [u8],
-    ) -> Result<CoreProgress, CoreError> {
+    ) -> Result<crate::Progress, CoreError> {
         self.inner
             .process(input, output)
             .map_err(|error| match error {
@@ -124,12 +122,12 @@ pub(crate) fn fuzz_decode(input: &[u8]) {
         assert!(decoder.total_output() <= MAX_OUTPUT);
 
         match result.status {
-            crate::DecodeStatus::Done => return,
-            crate::DecodeStatus::NeedInput => {
+            crate::Status::Done => return,
+            crate::Status::NeedInput => {
                 assert_eq!(input_offset, input.len());
                 finishing = true;
             }
-            crate::DecodeStatus::NeedOutput => {
+            crate::Status::NeedOutput => {
                 assert!(
                     result.consumed != 0 || result.produced != 0,
                     "decoder stalled while requesting output"

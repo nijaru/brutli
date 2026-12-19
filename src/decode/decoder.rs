@@ -6,19 +6,7 @@ use super::history::{History, Output};
 use super::metablock_header::{MetaBlockHeaderDecoder, MetaBlockHeaderError, MetaBlockKind};
 use super::stream_header::{StreamHeaderDecoder, StreamHeaderError};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ProcessStatus {
-    NeedInput,
-    NeedOutput,
-    Done,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct ProcessResult {
-    pub(crate) consumed: usize,
-    pub(crate) produced: usize,
-    pub(crate) status: ProcessStatus,
-}
+use crate::{Progress, Status};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum DecodeError {
@@ -105,18 +93,15 @@ impl Decoder {
         &mut self,
         input: &[u8],
         output: &mut [u8],
-    ) -> Result<ProcessResult, DecodeError> {
+    ) -> Result<Progress, DecodeError> {
         let result = self.run(input, output)?;
         if let Some(history) = &mut self.history {
-            history.commit(
-                &output[..result.produced],
-                result.status == ProcessStatus::Done,
-            );
+            history.commit(&output[..result.produced], result.status == Status::Done);
         }
         Ok(result)
     }
 
-    fn run(&mut self, input: &[u8], output: &mut [u8]) -> Result<ProcessResult, DecodeError> {
+    fn run(&mut self, input: &[u8], output: &mut [u8]) -> Result<Progress, DecodeError> {
         let mut input_cursor = 0;
         let mut output_cursor = 0;
 
@@ -127,10 +112,10 @@ impl Decoder {
                         self.stream_header
                             .decode(&mut self.reader, input, &mut input_cursor)?
                     else {
-                        return Ok(ProcessResult {
+                        return Ok(Progress {
                             consumed: input_cursor,
                             produced: output_cursor,
-                            status: ProcessStatus::NeedInput,
+                            status: Status::NeedInput,
                         });
                     };
 
@@ -149,10 +134,10 @@ impl Decoder {
                         self.metablock_header
                             .decode(&mut self.reader, input, &mut input_cursor)?
                     else {
-                        return Ok(ProcessResult {
+                        return Ok(Progress {
                             consumed: input_cursor,
                             produced: output_cursor,
-                            status: ProcessStatus::NeedInput,
+                            status: Status::NeedInput,
                         });
                     };
 
@@ -193,17 +178,17 @@ impl Decoder {
 
                     match progress.status {
                         CompressedStatus::NeedInput => {
-                            return Ok(ProcessResult {
+                            return Ok(Progress {
                                 consumed: input_cursor,
                                 produced: output_cursor,
-                                status: ProcessStatus::NeedInput,
+                                status: Status::NeedInput,
                             });
                         }
                         CompressedStatus::NeedOutput => {
-                            return Ok(ProcessResult {
+                            return Ok(Progress {
                                 consumed: input_cursor,
                                 produced: output_cursor,
-                                status: ProcessStatus::NeedOutput,
+                                status: Status::NeedOutput,
                             });
                         }
                         CompressedStatus::Done => {
@@ -225,18 +210,18 @@ impl Decoder {
                     }
 
                     if output_cursor == output.len() {
-                        return Ok(ProcessResult {
+                        return Ok(Progress {
                             consumed: input_cursor,
                             produced: output_cursor,
-                            status: ProcessStatus::NeedOutput,
+                            status: Status::NeedOutput,
                         });
                     }
 
                     if input_cursor == input.len() {
-                        return Ok(ProcessResult {
+                        return Ok(Progress {
                             consumed: input_cursor,
                             produced: output_cursor,
-                            status: ProcessStatus::NeedInput,
+                            status: Status::NeedInput,
                         });
                     }
 
@@ -264,10 +249,10 @@ impl Decoder {
                     }
 
                     if input_cursor == input.len() {
-                        return Ok(ProcessResult {
+                        return Ok(Progress {
                             consumed: input_cursor,
                             produced: output_cursor,
-                            status: ProcessStatus::NeedInput,
+                            status: Status::NeedInput,
                         });
                     }
 
@@ -279,10 +264,10 @@ impl Decoder {
                     };
                 }
                 Phase::Done => {
-                    return Ok(ProcessResult {
+                    return Ok(Progress {
                         consumed: input_cursor,
                         produced: output_cursor,
-                        status: ProcessStatus::Done,
+                        status: Status::Done,
                     });
                 }
             }
@@ -297,7 +282,7 @@ impl Decoder {
 
 #[cfg(test)]
 mod tests {
-    use super::{Decoder, ProcessStatus};
+    use super::{Decoder, Status};
 
     #[derive(Default)]
     struct Bits {
@@ -409,7 +394,7 @@ mod tests {
         let mut decoder = Decoder::with_max_window_bits(15);
         assert_eq!(
             decoder.process(&[], &mut []).unwrap().status,
-            ProcessStatus::NeedInput
+            Status::NeedInput
         );
         assert_eq!(
             decoder.process(&empty_stream(), &mut []),
@@ -429,7 +414,7 @@ mod tests {
 
         let result = decoder.process(&input, &mut output).unwrap();
 
-        assert_eq!(result.status, ProcessStatus::Done);
+        assert_eq!(result.status, Status::Done);
         assert_eq!(result.consumed, input.len());
         assert_eq!(result.produced, 0);
         assert!(decoder.history.is_some());
@@ -444,7 +429,7 @@ mod tests {
 
         let result = decoder.process(&input, &mut output).unwrap();
 
-        assert_eq!(result.status, ProcessStatus::Done);
+        assert_eq!(result.status, Status::Done);
         assert_eq!(result.consumed, input.len());
         assert_eq!(result.produced, output.len());
         assert_eq!(&output, b"brutli");
@@ -459,7 +444,7 @@ mod tests {
 
         let result = decoder.process(&input, &mut output).unwrap();
 
-        assert_eq!(result.status, ProcessStatus::Done);
+        assert_eq!(result.status, Status::Done);
         assert_eq!(result.consumed, input.len());
         assert_eq!(result.produced, 1);
         assert_eq!(&output, b"A");
@@ -474,13 +459,13 @@ mod tests {
         let mut output = [0; 1];
 
         let first = decoder.process(&input[..split], &mut output).unwrap();
-        assert_eq!(first.status, ProcessStatus::NeedInput);
+        assert_eq!(first.status, Status::NeedInput);
         assert_eq!(first.produced, 0);
 
         let second = decoder
             .process(&input[first.consumed..], &mut output)
             .unwrap();
-        assert_eq!(second.status, ProcessStatus::Done);
+        assert_eq!(second.status, Status::Done);
         assert_eq!(second.produced, 1);
         assert_eq!(&output, b"Z");
         assert_eq!(first.consumed + second.consumed, input.len());
@@ -494,7 +479,7 @@ mod tests {
 
         let first = decoder.process(&input, &mut first_output).unwrap();
 
-        assert_eq!(first.status, ProcessStatus::NeedOutput);
+        assert_eq!(first.status, Status::NeedOutput);
         assert_eq!(&first_output, b"ab");
 
         let mut second_output = [0; 4];
@@ -502,7 +487,7 @@ mod tests {
             .process(&input[first.consumed..], &mut second_output)
             .unwrap();
 
-        assert_eq!(second.status, ProcessStatus::Done);
+        assert_eq!(second.status, Status::Done);
         assert_eq!(&second_output, b"cdef");
         assert_eq!(first.consumed + second.consumed, input.len());
         assert_eq!(decoder.history_previous_bytes(), Some((b'f', b'e')));
@@ -516,7 +501,7 @@ mod tests {
 
         let first = decoder.process(&input[..2], &mut output).unwrap();
 
-        assert_eq!(first.status, ProcessStatus::NeedInput);
+        assert_eq!(first.status, Status::NeedInput);
         assert_eq!(first.consumed, 2);
         assert_eq!(first.produced, 0);
 
@@ -524,7 +509,7 @@ mod tests {
             .process(&input[first.consumed..], &mut output)
             .unwrap();
 
-        assert_eq!(second.status, ProcessStatus::Done);
+        assert_eq!(second.status, Status::Done);
         assert_eq!(second.produced, output.len());
         assert_eq!(&output, b"abcdef");
         assert_eq!(decoder.history_previous_bytes(), Some((b'f', b'e')));
@@ -538,7 +523,7 @@ mod tests {
 
         let result = decoder.process(&input, &mut output).unwrap();
 
-        assert_eq!(result.status, ProcessStatus::Done);
+        assert_eq!(result.status, Status::Done);
         assert_eq!(result.consumed, input.len());
         assert_eq!(result.produced, 0);
         assert_eq!(decoder.history_previous_bytes(), Some((0, 0)));

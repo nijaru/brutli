@@ -27,6 +27,11 @@ the stable references. Use held-out inputs before accepting a corpus win.
 
 ## Boundaries worth preserving
 
+Target RFC 7932 wire compatibility, not source compatibility with another
+crate. Keep one native streaming contract: both directions report consumed
+and produced bytes and the next resource needed. Drain queued encoded bytes
+before accepting another chunk so memory does not grow with a slow sink.
+
 Keep the codec independent of I/O. Never retain caller slices across calls.
 Fast paths must preserve progress counts, unconsumed input and output bytes
 beyond the reported prefix.
