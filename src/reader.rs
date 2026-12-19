@@ -9,6 +9,46 @@ use crate::{DecodeError, DecodeStatus, Decoder};
 /// underlying [`BufRead`] value returned by [`Self::into_inner`]. Decode errors
 /// are terminal: subsequent non-empty reads return the same decode error
 /// without accessing the underlying reader. Source I/O errors may be retried.
+///
+/// # Reading a length-delimited message
+///
+/// If a protocol specifies the compressed length, check it before decoding.
+/// [`Read::take`] prevents the decoder from consuming the next message. Check
+/// the remaining allowance too: this adapter stops at the first stream, even
+/// if the declared frame is longer. On error, don't assume the reader is at
+/// the next frame boundary.
+///
+/// ```
+/// use std::io::{self, BufRead, Read};
+/// use brutli::{Decoder, DecoderReader};
+///
+/// fn read_frame(input: &mut impl BufRead, length: u64) -> io::Result<Vec<u8>> {
+///     if length > 4 * 1024 * 1024 {
+///         return Err(io::Error::new(io::ErrorKind::InvalidData, "frame too large"));
+///     }
+///     let decoder = Decoder::with_limits(Some(16 * 1024 * 1024), 22);
+///     let mut reader = DecoderReader::with_decoder(input.take(length), decoder);
+///     let mut message = Vec::new();
+///     reader.read_to_end(&mut message)?;
+///     if reader.into_inner().limit() != 0 {
+///         return Err(io::Error::new(io::ErrorKind::InvalidData, "frame length mismatch"));
+///     }
+///     Ok(message)
+/// }
+///
+/// let mut wire = brutli::compress(b"first message");
+/// let length = wire.len() as u64;
+/// wire.extend_from_slice(b"next frame");
+/// let mut input = wire.as_slice();
+/// assert_eq!(read_frame(&mut input, length)?, b"first message");
+/// assert_eq!(input, b"next frame");
+/// # assert!(read_frame(&mut wire.as_slice(), length - 1).is_err());
+/// # assert!(read_frame(&mut wire.as_slice(), length + 1).is_err());
+/// # let mut untouched = wire.as_slice();
+/// # assert!(read_frame(&mut untouched, u64::MAX).is_err());
+/// # assert_eq!(untouched, wire.as_slice());
+/// # Ok::<(), io::Error>(())
+/// ```
 #[derive(Debug)]
 pub struct DecoderReader<R> {
     inner: R,

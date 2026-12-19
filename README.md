@@ -50,7 +50,7 @@ end of the first Brotli stream and preserves buffered trailing bytes:
 ```rust
 use std::io::{Cursor, Read};
 
-let decoder = brutli::Decoder::with_output_limit(16 * 1024 * 1024);
+let decoder = brutli::Decoder::with_limits(Some(16 * 1024 * 1024), 22);
 let mut reader = brutli::DecoderReader::with_decoder(Cursor::new(&compressed), decoder);
 let mut decoded = Vec::new();
 reader.read_to_end(&mut decoded)?;
@@ -62,6 +62,11 @@ output limit counts decoded bytes across calls. The window limit of 22 lets
 the decoder grow its history buffer to 4 MiB (`2^22` bytes). These limits
 don't cap total memory or CPU time. Budget separately for decoding tables,
 caller buffers and concurrent streams.
+
+For length-delimited messages, check the compressed length before decoding
+and require the stream to end exactly at the frame boundary. See the
+[`DecoderReader` example](src/reader.rs) for how to combine `Read::take`
+with decoder limits. Set I/O deadlines separately on the underlying transport.
 
 ## Encoding
 
