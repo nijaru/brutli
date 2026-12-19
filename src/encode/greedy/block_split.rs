@@ -37,8 +37,13 @@ pub(super) struct SplitResult {
 #[derive(Debug, Clone)]
 pub(super) struct BlockSplitEncoding {
     split: BlockSplit,
-    type_code: Option<PrefixEncoding>,
-    length_code: Option<PrefixEncoding>,
+    codes: Option<SwitchCodes>,
+}
+
+#[derive(Debug, Clone)]
+struct SwitchCodes {
+    block_type: PrefixEncoding,
+    length: PrefixEncoding,
 }
 
 #[derive(Debug)]
@@ -113,11 +118,7 @@ impl SplitResult {
 impl BlockSplitEncoding {
     pub(super) fn new(split: BlockSplit) -> Option<Self> {
         if split.num_types == 1 {
-            return Some(Self {
-                split,
-                type_code: None,
-                length_code: None,
-            });
+            return Some(Self { split, codes: None });
         }
 
         let mut type_frequencies = vec![0_usize; split.num_types + 2];
@@ -133,8 +134,10 @@ impl BlockSplitEncoding {
 
         Some(Self {
             split,
-            type_code: Some(PrefixEncoding::from_frequencies(&type_frequencies)?),
-            length_code: Some(PrefixEncoding::from_frequencies(&length_frequencies)?),
+            codes: Some(SwitchCodes {
+                block_type: PrefixEncoding::from_frequencies(&type_frequencies)?,
+                length: PrefixEncoding::from_frequencies(&length_frequencies)?,
+            }),
         })
     }
 
@@ -147,55 +150,37 @@ impl BlockSplitEncoding {
             writer,
             u8::try_from(self.split.num_types - 1).expect("block type count fits in u8"),
         );
-        if self.split.num_types == 1 {
+        let Some(codes) = &self.codes else {
             return;
-        }
-
-        let type_code = self
-            .type_code
-            .as_ref()
-            .expect("multi-type split has a block-type code");
-        let length_code = self
-            .length_code
-            .as_ref()
-            .expect("multi-type split has a block-length code");
-        type_code.write_tree(
+        };
+        codes.block_type.write_tree(
             writer,
             u16::try_from(self.split.num_types + 2).expect("block-type alphabet fits in u16"),
         );
-        length_code.write_tree(writer, BLOCK_LENGTH_ALPHABET_SIZE as u16);
-        write_block_length(writer, length_code, self.split.lengths[0]);
+        codes
+            .length
+            .write_tree(writer, BLOCK_LENGTH_ALPHABET_SIZE as u16);
+        write_block_length(
+            writer,
+            &codes.length,
+            block_length_code(self.split.lengths[0]),
+        );
     }
 
     /// Exact bits written by block switches when consuming `symbols` symbols.
     pub(super) fn switch_bits(&self, symbols: usize) -> usize {
-        if self.split.num_types == 1 || symbols == 0 {
+        let Some(codes) = &self.codes else {
             return 0;
-        }
-        let type_code = self
-            .type_code
-            .as_ref()
-            .expect("multi-type split has a block-type code");
-        let length_code = self
-            .length_code
-            .as_ref()
-            .expect("multi-type split has a block-length code");
-        let mut calculator = BlockTypeCodeCalculator::new();
-        calculator.next(self.split.types[0]);
-        let mut consumed = 0_usize;
-        let mut remaining = self.split.lengths[0];
-        let mut index = 1_usize;
-        let mut bits = 0_usize;
-        while consumed + remaining < symbols {
-            consumed += remaining;
-            let block_type = self.split.types[index];
-            bits += usize::from(type_code.symbol_bit_len(calculator.next(block_type)));
-            let length = self.split.lengths[index];
-            let code = block_length_code(length);
-            bits +=
-                usize::from(length_code.symbol_bit_len(code.symbol)) + usize::from(code.extra_bits);
-            remaining = length;
-            index += 1;
+        };
+        let mut cursor = self.cursor();
+        let mut left = symbols;
+        let mut bits = 0;
+        while left > cursor.remaining {
+            left -= cursor.remaining;
+            let (block_type, length) = cursor.advance_block();
+            bits += usize::from(codes.block_type.symbol_bit_len(block_type))
+                + usize::from(codes.length.symbol_bit_len(length.symbol))
+                + usize::from(length.extra_bits);
         }
         bits
     }
@@ -213,25 +198,23 @@ impl BlockSplitEncoding {
 }
 
 impl BlockCursor<'_> {
-    fn switch_block(&mut self, writer: &mut BitWriter) {
+    fn advance_block(&mut self) -> (u16, BlockLengthCode) {
         self.block_index += 1;
-        let block_type = self.encoding.split.types[self.block_index];
-        let type_symbol = self.type_calculator.next(block_type);
-        self.encoding
-            .type_code
+        let split = &self.encoding.split;
+        self.remaining = split.lengths[self.block_index];
+        let symbol = self.type_calculator.next(split.types[self.block_index]);
+        (symbol, block_length_code(self.remaining))
+    }
+
+    fn switch_block(&mut self, writer: &mut BitWriter) {
+        let (block_type, length) = self.advance_block();
+        let codes = self
+            .encoding
+            .codes
             .as_ref()
-            .expect("multi-type split has a block-type code")
-            .write_symbol(writer, type_symbol);
-        let length = self.encoding.split.lengths[self.block_index];
-        write_block_length(
-            writer,
-            self.encoding
-                .length_code
-                .as_ref()
-                .expect("multi-type split has a block-length code"),
-            length,
-        );
-        self.remaining = length;
+            .expect("only multi-type splits switch blocks");
+        codes.block_type.write_symbol(writer, block_type);
+        write_block_length(writer, &codes.length, length);
     }
 
     #[inline(always)]
@@ -835,8 +818,7 @@ fn block_length_code(length: usize) -> BlockLengthCode {
     }
 }
 
-fn write_block_length(writer: &mut BitWriter, code: &PrefixEncoding, length: usize) {
-    let length_code = block_length_code(length);
+fn write_block_length(writer: &mut BitWriter, code: &PrefixEncoding, length_code: BlockLengthCode) {
     code.write_symbol(writer, length_code.symbol);
     writer.write_bits(length_code.extra as u64, length_code.extra_bits);
 }
@@ -1481,7 +1463,7 @@ mod tests {
         let mut header = super::BitWriter::default();
         encoding.write_header(&mut header);
         let header_bits = header.bit_len();
-        for symbols in [0, 1, 10, 11, 15, 16, 22, 26, 27] {
+        for symbols in 0..=27 {
             let mut writer = super::BitWriter::default();
             encoding.write_header(&mut writer);
             let mut cursor = encoding.cursor();
