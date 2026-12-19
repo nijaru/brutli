@@ -1,20 +1,7 @@
 use super::bit_reader::{BitReader, BulkReader};
+use crate::lengths::{COPY_BASE, COPY_EXTRA_BITS, INSERT_BASE, INSERT_EXTRA_BITS};
 
 const COMMAND_SYMBOL_COUNT: u16 = 704;
-
-const INSERT_BASE: [u16; 24] = [
-    0, 1, 2, 3, 4, 5, 6, 8, 10, 14, 18, 26, 34, 50, 66, 98, 130, 194, 322, 578, 1090, 2114, 6210,
-    22594,
-];
-const INSERT_EXTRA_BITS: [u8; 24] = [
-    0, 0, 0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 7, 8, 9, 10, 12, 14, 24,
-];
-const COPY_BASE: [u16; 24] = [
-    2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 14, 18, 22, 30, 38, 54, 70, 102, 134, 198, 326, 582, 1094, 2118,
-];
-const COPY_EXTRA_BITS: [u8; 24] = [
-    0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 7, 8, 9, 10, 24,
-];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Command {
@@ -56,27 +43,22 @@ impl CommandDecoder {
         input: &[u8],
         cursor: &mut usize,
     ) -> Option<Command> {
-        self.decode_with(|n| reader.read_bits(input, cursor, n))
-    }
-
-    #[inline(always)]
-    pub(super) fn decode_with(self, read: impl FnOnce(u32) -> Option<u64>) -> Option<Command> {
-        let count = self.insert_extra_bits + self.copy_extra_bits;
-        let extra = read(u32::from(count))?;
-        let insert = extra & ((1 << self.insert_extra_bits) - 1);
-        let copy = extra >> self.insert_extra_bits;
-        let copy_length = usize::from(self.copy_base) + copy as usize;
-        Some(Command {
-            insert_length: usize::from(self.insert_base) + insert as usize,
-            copy_length,
-            implicit_distance_zero: self.implicit_distance_zero,
-        })
+        let extra = reader.read_bits(input, cursor, self.extra_bits())?;
+        Some(self.command(extra))
     }
 
     #[inline(always)]
     pub(super) fn decode_bulk(self, bits: &mut BulkReader<'_>) -> Command {
-        let count = u32::from(self.insert_extra_bits + self.copy_extra_bits);
-        let extra = bits.extra(count);
+        self.command(bits.extra(self.extra_bits()))
+    }
+
+    #[inline(always)]
+    fn extra_bits(self) -> u32 {
+        u32::from(self.insert_extra_bits + self.copy_extra_bits)
+    }
+
+    #[inline(always)]
+    fn command(self, extra: u64) -> Command {
         let insert = extra & ((1 << self.insert_extra_bits) - 1);
         let copy = extra >> self.insert_extra_bits;
         Command {
@@ -108,9 +90,9 @@ impl CommandDecoder {
         let copy_code = copy_group + (symbol & 7) as usize;
 
         Self {
-            insert_base: INSERT_BASE[insert_code],
+            insert_base: INSERT_BASE[insert_code] as u16,
             insert_extra_bits: INSERT_EXTRA_BITS[insert_code],
-            copy_base: COPY_BASE[copy_code],
+            copy_base: COPY_BASE[copy_code] as u16,
             copy_extra_bits: COPY_EXTRA_BITS[copy_code],
             implicit_distance_zero,
         }

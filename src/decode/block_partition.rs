@@ -1,14 +1,7 @@
 use super::bit_reader::BitReader;
 use super::prefix_code::PrefixCode;
 use super::prefix_code_decoder::{PrefixCodeDecoder, PrefixCodeDecoderError};
-
-const BLOCK_LENGTH_OFFSETS: [usize; 26] = [
-    1, 5, 9, 13, 17, 25, 33, 41, 49, 65, 81, 97, 113, 145, 177, 209, 241, 305, 369, 497, 753, 1265,
-    2289, 4337, 8433, 16625,
-];
-const BLOCK_LENGTH_EXTRA_BITS: [u8; 26] = [
-    2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 6, 6, 7, 8, 9, 10, 11, 12, 13, 24,
-];
+use crate::lengths::{BLOCK_LENGTH_ALPHABET_SIZE, BLOCK_LENGTH_EXTRA_BITS, BLOCK_LENGTH_OFFSETS};
 
 #[derive(Debug)]
 pub(super) struct BlockPartition {
@@ -70,7 +63,10 @@ impl BlockPartitionDecoder {
                     let Some(code) = decoder.decode(reader, input, cursor)? else {
                         return Ok(None);
                     };
-                    self.state = State::LengthCode(code, PrefixCodeDecoder::new(26));
+                    self.state = State::LengthCode(
+                        code,
+                        PrefixCodeDecoder::new(BLOCK_LENGTH_ALPHABET_SIZE as u16),
+                    );
                 }
                 State::LengthCode(_, decoder) => {
                     let Some(code) = decoder.decode(reader, input, cursor)? else {

@@ -2,23 +2,15 @@ use std::sync::OnceLock;
 
 use super::super::bit_writer::BitWriter;
 use super::super::prefix_code::{PrefixEncoding, write_var_len_u8};
+use crate::lengths::{BLOCK_LENGTH_ALPHABET_SIZE, BLOCK_LENGTH_EXTRA_BITS, BLOCK_LENGTH_OFFSETS};
 
 const MAX_BLOCK_TYPES: usize = 256;
 const CODE_LENGTH_CODES: usize = 18;
-const BLOCK_LENGTH_ALPHABET_SIZE: usize = 26;
 const MAX_CONTEXT_MAP_RUN_LENGTH_PREFIX: u32 = 6;
 const CONTEXT_MAP_SYMBOL_BITS: u32 = 9;
 const LOG2_TABLE_SIZE: usize = 256;
 
 static LOG2_TABLE: OnceLock<[f64; LOG2_TABLE_SIZE]> = OnceLock::new();
-
-const BLOCK_LENGTH_OFFSETS: [usize; BLOCK_LENGTH_ALPHABET_SIZE] = [
-    1, 5, 9, 13, 17, 25, 33, 41, 49, 65, 81, 97, 113, 145, 177, 209, 241, 305, 369, 497, 753, 1265,
-    2289, 4337, 8433, 16625,
-];
-const BLOCK_LENGTH_EXTRA_BITS: [u8; BLOCK_LENGTH_ALPHABET_SIZE] = [
-    2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 6, 6, 7, 8, 9, 10, 11, 12, 13, 24,
-];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct BlockSplit {

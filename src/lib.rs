@@ -11,6 +11,7 @@ use std::fmt;
 mod decode;
 mod dictionary;
 mod encode;
+mod lengths;
 mod reader;
 
 pub use reader::DecoderReader;

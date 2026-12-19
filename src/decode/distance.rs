@@ -64,7 +64,7 @@ impl RecentDistances {
     }
 
     #[inline(always)]
-    pub(super) fn decode_with(
+    fn decode_with(
         &self,
         symbol: u16,
         postfix_bits: u8,
@@ -94,26 +94,9 @@ impl RecentDistances {
         direct_codes: u16,
         bits: &mut BulkReader<'_>,
     ) -> Result<usize, DistanceError> {
-        if symbol < SHORT_CODE_COUNT {
-            return self.resolve_short(symbol);
-        }
-        let raw = symbol - SHORT_CODE_COUNT;
-        let (code, direct, postfix) = if postfix_bits == 0 && direct_codes == 0 {
-            (raw, 0, 0)
-        } else if raw < direct_codes {
-            return Ok(usize::from(raw) + 1);
-        } else {
-            (raw - direct_codes, direct_codes, postfix_bits)
-        };
-        let high = code >> postfix;
-        let width = 1 + (high >> 1);
-        if width > MAX_DISTANCE_BITS {
-            return Err(DistanceError::InvalidSymbol);
-        }
-        let extra = bits.extra(u32::from(width));
-        let low = code & ((1 << postfix) - 1);
-        let offset = ((2 + usize::from(high & 1)) << width) - 4;
-        Ok(((offset + extra as usize) << postfix) + usize::from(low) + usize::from(direct) + 1)
+        let distance =
+            self.decode_with(symbol, postfix_bits, direct_codes, |n| Some(bits.extra(n)))?;
+        Ok(distance.expect("bulk reads always provide the requested bits"))
     }
 
     #[inline(always)]
