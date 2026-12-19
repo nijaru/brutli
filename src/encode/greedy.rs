@@ -3,7 +3,7 @@ mod literal_context;
 
 use block_split::{
     BlockCursor, BlockSplitEncoding, GreedyBlockSplitter, HqKind, SplitResult,
-    cluster_histograms_variants, hq_split_symbols_variants, write_context_map,
+    cluster_histograms_candidates, hq_split_symbols_variants, write_context_map,
     write_trivial_context_map,
 };
 
@@ -650,8 +650,10 @@ impl EncodingBundle {
         Some(())
     }
 
-    /// Build iterative high-quality block splits for every category. Evaluated
-    /// once against the winning parse so the refinement passes stay cheap.
+    /// Build the best high-quality block split, context map and tree layout for
+    /// every category. Each category is chosen independently by exact wire cost
+    /// (split headers and switches, context map, trees and data bits), then the
+    /// combined split bundle is returned as a single candidate.
     fn high_quality_split_variants(&self, input: &[u8]) -> Vec<(Vec<u8>, Vec<u8>, GreedySplits)> {
         if self.config.quality() < 10 {
             return Vec::new();
@@ -674,22 +676,34 @@ impl EncodingBundle {
             .collect();
         let distance_symbols: Vec<u16> =
             distance_entries.iter().map(|&(_, symbol)| symbol).collect();
-        let build_distance = |split: &SplitResult| -> (Vec<u8>, SplitResult) {
-            let trivial = (
-                Vec::new(),
-                SplitResult {
-                    split: split.split.clone(),
-                    histograms: split.histograms.clone(),
-                },
-            );
-            if distance_entries.is_empty() {
-                return trivial;
+
+        let mut command_candidates = vec![self.splits.command.clone()];
+        let (hq_command, command_alternates) = hq_split_symbols_variants(
+            &command_symbols,
+            usize::from(COMMAND_ALPHABET_SIZE),
+            self.config.quality(),
+            HqKind::Command,
+        );
+        command_candidates.push(hq_command);
+        command_candidates.extend(command_alternates);
+        let mut chosen_command = self.splits.command.clone();
+        let mut best_bits = None;
+        for candidate in command_candidates {
+            if let Some(bits) =
+                category_model_bits(&[], &candidate, COMMAND_ALPHABET_SIZE, optimize, None, 0)
+                && best_bits.is_none_or(|best| bits < best)
+            {
+                best_bits = Some(bits);
+                chosen_command = candidate;
             }
-            let Some(trivial_bits) =
-                distance_model_bits(&trivial.0, &trivial.1, self.distance_alphabet, optimize)
-            else {
-                return trivial;
-            };
+        }
+
+        let mut distance_candidates: Vec<(Vec<u8>, SplitResult)> = Vec::new();
+        let mut add_distance_split = |split: &SplitResult| {
+            distance_candidates.push((Vec::new(), split.clone()));
+            if distance_entries.is_empty() {
+                return;
+            }
             let mut histograms =
                 vec![vec![0; usize::from(self.distance_alphabet)]; split.split.num_types() * 4];
             for (&(context, symbol), block) in
@@ -697,151 +711,106 @@ impl EncodingBundle {
             {
                 histograms[block * 4 + usize::from(context)][usize::from(symbol)] += 1;
             }
-            let ((map, groups), alternate) = cluster_histograms_variants(histograms);
-            let mut best = trivial;
-            let mut best_bits = trivial_bits;
-            let mut consider = |map: Vec<u8>, groups: Vec<Vec<usize>>| {
-                let result = SplitResult {
-                    split: split.split.clone(),
-                    histograms: groups,
-                };
-                if let Some(bits) =
-                    distance_model_bits(&map, &result, self.distance_alphabet, optimize)
-                    && bits < best_bits
-                {
-                    best = (map, result);
-                    best_bits = bits;
-                }
-            };
-            consider(map, groups);
-            if let Some((map, groups)) = alternate {
-                consider(map, groups);
+            for (map, groups) in
+                cluster_histograms_candidates(histograms, self.config.quality() >= 11)
+            {
+                distance_candidates.push((
+                    map,
+                    SplitResult {
+                        split: split.split.clone(),
+                        histograms: groups,
+                    },
+                ));
             }
-            best
         };
-        let (command, command_alternate) = hq_split_symbols_variants(
-            &command_symbols,
-            usize::from(COMMAND_ALPHABET_SIZE),
-            self.config.quality(),
-            HqKind::Command,
-        );
-        let (distance_hq, distance_hq_alternate) = hq_split_symbols_variants(
+        add_distance_split(&self.splits.distance);
+        let (hq_distance, distance_alternates) = hq_split_symbols_variants(
             &distance_symbols,
             usize::from(self.distance_alphabet),
             self.config.quality(),
             HqKind::Distance,
         );
-        let cur_distance = build_distance(&self.splits.distance);
-        let hq_distance = build_distance(&distance_hq);
-        let hq_distance_alt = distance_hq_alternate.as_ref().map(&build_distance);
+        add_distance_split(&hq_distance);
+        for alternate in &distance_alternates {
+            add_distance_split(alternate);
+        }
+        let mut chosen_distance = self.splits.distance.clone();
+        let mut chosen_distance_map = Vec::new();
+        let mut best_bits = None;
+        for (map, candidate) in distance_candidates {
+            if let Some(bits) = category_model_bits(
+                &map,
+                &candidate,
+                self.distance_alphabet,
+                optimize,
+                Some(2),
+                0,
+            ) && best_bits.is_none_or(|best| bits < best)
+            {
+                best_bits = Some(bits);
+                chosen_distance = candidate;
+                chosen_distance_map = map;
+            }
+        }
 
         let literal_count = self.literal_frequencies.iter().sum::<usize>();
-        let build_literal = |split: block_split::BlockSplit| {
-            let mut histograms = vec![vec![0; 256]; split.num_types() * 64];
-            for (position, block) in self
-                .literal_positions(input.len())
-                .zip(split.symbol_types())
-            {
-                let context = super::literal_context_id(input, position, self.literal_mode);
-                histograms[block * 64 + context][usize::from(input[position])] += 1;
-            }
-            let ((map, groups), alternate) = cluster_histograms_variants(histograms);
-            let primary = (
-                map,
-                SplitResult {
-                    split: split.clone(),
-                    histograms: groups,
-                },
-            );
-            let alternate = alternate.map(|(map, groups)| {
-                (
-                    map,
-                    SplitResult {
-                        split,
-                        histograms: groups,
-                    },
-                )
-            });
-            (primary, alternate)
-        };
-        let (cur_literal, cur_literal_alt) = if literal_count == 0 {
-            (
-                (self.literal_map.clone(), self.splits.literal.clone()),
-                None,
-            )
-        } else {
-            build_literal(self.splits.literal.split.clone())
-        };
-        let (hq_literal, hq_literal_alt) = if literal_count == 0 {
-            (
-                (self.literal_map.clone(), self.splits.literal.clone()),
-                None,
-            )
-        } else {
+        let mut chosen_literal = (self.literal_map.clone(), self.splits.literal.clone());
+        if literal_count != 0 {
+            let mut literal_candidates: Vec<(Vec<u8>, SplitResult)> = Vec::new();
+            let mut add_literal_split = |split: &block_split::BlockSplit| {
+                let mut histograms = vec![vec![0; 256]; split.num_types() * 64];
+                for (position, block) in self
+                    .literal_positions(input.len())
+                    .zip(split.symbol_types())
+                {
+                    let context = super::literal_context_id(input, position, self.literal_mode);
+                    histograms[block * 64 + context][usize::from(input[position])] += 1;
+                }
+                for (map, groups) in
+                    cluster_histograms_candidates(histograms, self.config.quality() >= 11)
+                {
+                    literal_candidates.push((
+                        map,
+                        SplitResult {
+                            split: split.clone(),
+                            histograms: groups,
+                        },
+                    ));
+                }
+            };
+            add_literal_split(&self.splits.literal.split);
             let data: Vec<u8> = self
                 .literal_positions(input.len())
                 .map(|position| input[position])
                 .collect();
-            let (literal_split, literal_split_alternate) =
+            let (literal_split, literal_alternates) =
                 hq_split_symbols_variants(&data, 256, self.config.quality(), HqKind::Literal);
-            let (primary, context_alt) = build_literal(literal_split.split);
-            let alternate = if let Some(alt_split) = literal_split_alternate {
-                let (alt_primary, alt_context) = build_literal(alt_split.split);
-                Some(alt_context.unwrap_or(alt_primary))
-            } else {
-                context_alt
-            };
-            (primary, alternate)
-        };
+            add_literal_split(&literal_split.split);
+            for alternate in &literal_alternates {
+                add_literal_split(&alternate.split);
+            }
+            let mut best_bits = None;
+            for (map, candidate) in literal_candidates {
+                let header_bits = 2 * candidate.split.num_types();
+                if let Some(bits) =
+                    category_model_bits(&map, &candidate, 256, optimize, Some(6), header_bits)
+                    && best_bits.is_none_or(|best| bits < best)
+                {
+                    best_bits = Some(bits);
+                    chosen_literal = (map, candidate);
+                }
+            }
+        }
 
-        let mut variants = Vec::new();
-        variants.push((
-            cur_literal.0.clone(),
-            cur_distance.0.clone(),
+        vec![(
+            chosen_literal.0,
+            chosen_distance_map,
             GreedySplits {
-                literal: cur_literal.1.clone(),
-                command: self.splits.command.clone(),
-                distance: cur_distance.1.clone(),
+                literal: chosen_literal.1,
+                command: chosen_command,
+                distance: chosen_distance,
             },
-        ));
-        if let Some((map, split)) = &cur_literal_alt {
-            variants.push((
-                map.clone(),
-                cur_distance.0.clone(),
-                GreedySplits {
-                    literal: split.clone(),
-                    command: self.splits.command.clone(),
-                    distance: cur_distance.1.clone(),
-                },
-            ));
-        }
-        variants.push((
-            hq_literal.0.clone(),
-            hq_distance.0.clone(),
-            GreedySplits {
-                literal: hq_literal.1.clone(),
-                command: command.clone(),
-                distance: hq_distance.1.clone(),
-            },
-        ));
-        let has_hq_alt =
-            command_alternate.is_some() || hq_literal_alt.is_some() || hq_distance_alt.is_some();
-        if has_hq_alt {
-            let (literal_map, literal_split) =
-                hq_literal_alt.unwrap_or_else(|| (hq_literal.0.clone(), hq_literal.1.clone()));
-            let (distance_map, distance_split) =
-                hq_distance_alt.unwrap_or_else(|| (hq_distance.0.clone(), hq_distance.1.clone()));
-            variants.push((
-                literal_map,
-                distance_map,
-                GreedySplits {
-                    literal: literal_split,
-                    command: command_alternate.unwrap_or(command),
-                    distance: distance_split,
-                },
-            ));
-        }
-        variants
+        )]
     }
 
     /// Price the next parse from actual symbols, but choose the winner by
@@ -1433,23 +1402,34 @@ impl LiteralContextPlan {
     }
 }
 
-fn distance_model_bits(
+fn category_model_bits(
     map: &[u8],
     result: &SplitResult,
     alphabet_size: u16,
     optimize: bool,
+    context_bits: Option<usize>,
+    extra_header_bits: usize,
 ) -> Option<usize> {
+    let split_encoding = block_split::BlockSplitEncoding::new(result.split.clone())?;
     let codes = prefix_codes(&result.histograms, alphabet_size, optimize)?;
     let mut writer = BitWriter::default();
-    if map.is_empty() {
-        write_trivial_context_map(&mut writer, codes.len(), 2)?;
-    } else {
-        write_context_map(&mut writer, map, codes.len())?;
+    split_encoding.write_header(&mut writer);
+    if let Some(context_bits) = context_bits {
+        if map.is_empty() {
+            write_trivial_context_map(&mut writer, codes.len(), context_bits)?;
+        } else {
+            write_context_map(&mut writer, map, codes.len())?;
+        }
     }
     for code in &codes {
         code.write_tree(&mut writer, alphabet_size);
     }
-    let mut bits = writer.bit_len();
+    let symbols = result
+        .histograms
+        .iter()
+        .map(|histogram| histogram.iter().sum::<usize>())
+        .sum::<usize>();
+    let mut bits = writer.bit_len() + split_encoding.switch_bits(symbols) + extra_header_bits;
     for (code, histogram) in codes.iter().zip(&result.histograms) {
         bits += code.data_bits(histogram);
     }

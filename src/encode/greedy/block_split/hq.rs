@@ -1,7 +1,7 @@
 //! High-quality block splitting for qualities 10 and 11, mirroring the
 //! upstream `SplitByteVector` iterative entropy-code refinement.
 
-use super::{BlockSplit, SplitResult, cluster_histograms_variants, fast_log2, log2_table};
+use super::{BlockSplit, SplitResult, cluster_histograms_candidates, fast_log2, log2_table};
 
 pub(crate) trait Symbol: Copy {
     fn index(self) -> usize;
@@ -62,9 +62,11 @@ impl Kind {
 }
 
 const MIN_LENGTH_FOR_SPLITTING: usize = 128;
-// Fewer initial entropy codes keep quality 10/11 block splitting cheap on
-// large inputs; upstream starts up to 100 just for clustering to discard most.
-const HQ_HISTOGRAM_CAP: usize = 32;
+// Quality 11 uses up to 80 initial entropy codes; quality 10 stays at 32 to
+// keep its block search cheap. The old 32-code limit came from the u32
+// switch signal; the search now uses a u128 bitset so up to 128 fit.
+const HQ11_HISTOGRAM_CAP: usize = 80;
+const HQ10_HISTOGRAM_CAP: usize = 32;
 const PROLOGUE_LENGTH: usize = 2000;
 const PROLOGUE_SLOPE: f64 = 0.07 / PROLOGUE_LENGTH as f64;
 const MAX_BLOCK_SWITCH_COST_BIAS: f64 = 0.77;
@@ -139,7 +141,7 @@ fn find_blocks<T: Symbol>(
     histograms: &[Vec<usize>],
     insert_cost: &mut [f64],
     costs: &mut [f64],
-    switch_signal: &mut [u32],
+    switch_signal: &mut [u128],
     block_ids: &mut [u8],
 ) -> usize {
     let count = histograms.len();
@@ -147,9 +149,9 @@ fn find_blocks<T: Symbol>(
         block_ids.fill(0);
         return 1;
     }
-    debug_assert!(count <= 32);
+    debug_assert!(count <= 128);
     let table = log2_table();
-    let mut log_totals = [0.0_f64; 32];
+    let mut log_totals = [0.0_f64; 128];
     for (index, histogram) in histograms.iter().enumerate() {
         log_totals[index] = fast_log2(histogram.iter().sum::<usize>(), table);
     }
@@ -179,12 +181,12 @@ fn find_blocks<T: Symbol>(
         } else {
             switch_cost
         };
-        let mut signal = 0_u32;
+        let mut signal = 0_u128;
         for (index, cost) in costs.iter_mut().enumerate() {
             let value = *cost - minimum;
             if value >= switch {
                 *cost = switch;
-                signal |= 1_u32 << index;
+                signal |= 1_u128 << index;
             } else {
                 *cost = value;
             }
@@ -197,7 +199,7 @@ fn find_blocks<T: Symbol>(
     let mut current_id = block_ids[byte_index];
     while byte_index > 0 {
         byte_index -= 1;
-        if switch_signal[byte_index] & (1_u32 << current_id) != 0
+        if switch_signal[byte_index] & (1_u128 << current_id) != 0
             && current_id != block_ids[byte_index]
         {
             current_id = block_ids[byte_index];
@@ -240,7 +242,7 @@ fn build_clustered_split(
     block_lengths: &[usize],
     (map, groups): (Vec<u8>, Vec<Vec<usize>>),
 ) -> SplitResult {
-    let mut remap = vec![u8::MAX; groups.len()];
+    let mut remap = vec![usize::MAX; groups.len()];
     let mut next_type = 0_usize;
     let mut split = BlockSplit {
         types: Vec::new(),
@@ -250,14 +252,15 @@ fn build_clustered_split(
     let mut reordered = vec![Vec::new(); groups.len()];
     for (&cluster, &length) in map.iter().zip(block_lengths) {
         let old = usize::from(cluster);
-        let kind = if remap[old] == u8::MAX {
-            remap[old] = next_type as u8;
+        let mapped = if remap[old] == usize::MAX {
+            remap[old] = next_type;
             reordered[next_type] = groups[old].clone();
             next_type += 1;
-            (next_type - 1) as u8
+            remap[old]
         } else {
             remap[old]
         };
+        let kind = mapped as u8;
         if split.types.last() == Some(&kind) {
             *split.lengths.last_mut().expect("split has a block") += length;
         } else {
@@ -278,7 +281,8 @@ fn cluster_blocks_variants<T: Symbol>(
     block_ids: &[u8],
     alphabet_size: usize,
     num_blocks: usize,
-) -> (SplitResult, Option<SplitResult>) {
+    include_pairwise: bool,
+) -> (SplitResult, Vec<SplitResult>) {
     let mut block_lengths = Vec::with_capacity(num_blocks);
     let mut block_histograms = Vec::with_capacity(num_blocks);
     let mut position = 0_usize;
@@ -298,11 +302,16 @@ fn cluster_blocks_variants<T: Symbol>(
     block_lengths.push(data.len() - position);
     debug_assert_eq!(block_lengths.len(), num_blocks);
 
-    let (primary, alternate) = cluster_histograms_variants(block_histograms);
-    (
-        build_clustered_split(&block_lengths, primary),
-        alternate.map(|clusters| build_clustered_split(&block_lengths, clusters)),
-    )
+    let mut candidates =
+        cluster_histograms_candidates(block_histograms, include_pairwise).into_iter();
+    let primary = build_clustered_split(
+        &block_lengths,
+        candidates.next().expect("greedy cluster variant"),
+    );
+    let alternates = candidates
+        .map(|clusters| build_clustered_split(&block_lengths, clusters))
+        .collect();
+    (primary, alternates)
 }
 
 fn block_histograms_count<T: Symbol>(data: &[T], alphabet_size: usize) -> Vec<usize> {
@@ -328,22 +337,30 @@ pub(crate) fn split_symbols_variants<T: Symbol>(
     alphabet_size: usize,
     quality: u8,
     kind: Kind,
-) -> (SplitResult, Option<SplitResult>) {
+) -> (SplitResult, Vec<SplitResult>) {
     if data.is_empty() {
         return (
             SplitResult::single_block(0, vec![vec![0; alphabet_size]]),
-            None,
+            Vec::new(),
         );
     }
     let parameters = kind.parameters();
-    let max_histograms = parameters.max_histograms.min(HQ_HISTOGRAM_CAP);
+    let cap = if quality >= 11 {
+        HQ11_HISTOGRAM_CAP
+    } else {
+        HQ10_HISTOGRAM_CAP
+    };
+    let max_histograms = parameters.max_histograms.min(cap);
     let mut count = (data.len() / parameters.symbols_per_histogram + 1).min(max_histograms);
     if data.len() < MIN_LENGTH_FOR_SPLITTING || count <= 1 {
         let mut histogram = vec![0; alphabet_size];
         for &symbol in data {
             histogram[symbol.index()] += 1;
         }
-        return (SplitResult::single_block(data.len(), vec![histogram]), None);
+        return (
+            SplitResult::single_block(data.len(), vec![histogram]),
+            Vec::new(),
+        );
     }
 
     let mut histograms = initial_entropy_codes(data, parameters.stride, alphabet_size, count);
@@ -351,9 +368,9 @@ pub(crate) fn split_symbols_variants<T: Symbol>(
     let mut block_ids = vec![0_u8; data.len()];
     let mut insert_cost = vec![0.0_f64; alphabet_size * count];
     let mut costs = vec![0.0_f64; count];
-    let mut switch_signal = vec![0_u32; data.len()];
+    let mut switch_signal = vec![0_u128; data.len()];
     let mut num_blocks = 0_usize;
-    let iterations = if quality < 11 { 3 } else { 5 };
+    let iterations = if quality < 11 { 3 } else { 10 };
     for _ in 0..iterations {
         num_blocks = find_blocks(
             data,
@@ -369,7 +386,7 @@ pub(crate) fn split_symbols_variants<T: Symbol>(
         build_block_histograms(data, &block_ids, &mut histograms, count);
         histograms.truncate(count);
     }
-    cluster_blocks_variants(data, &block_ids, alphabet_size, num_blocks)
+    cluster_blocks_variants(data, &block_ids, alphabet_size, num_blocks, quality >= 11)
 }
 
 #[cfg(test)]
@@ -416,6 +433,17 @@ mod tests {
             symbol_types_lengths(&again.split),
             symbol_types_lengths(&result.split)
         );
+    }
+
+    #[test]
+    fn clustered_split_handles_256_block_types() {
+        let map: Vec<u8> = (0..=255).map(|id| id as u8).collect();
+        let lengths = vec![1_usize; 256];
+        let groups: Vec<Vec<usize>> = (0..256).map(|id| vec![id + 1]).collect();
+        let result = super::build_clustered_split(&lengths, (map, groups));
+        assert_eq!(result.split.num_types, 256);
+        assert_eq!(result.split.types.len(), 256);
+        assert_eq!(result.histograms.len(), 256);
     }
 
     #[test]

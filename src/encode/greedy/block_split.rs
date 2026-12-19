@@ -890,6 +890,14 @@ fn greedy_cluster_histograms(histograms: &[Vec<usize>]) -> (Vec<u8>, Vec<Vec<usi
             costs[index] += best;
         }
     }
+    let mut previous = 0_u8;
+    for (id, row) in histograms.iter().enumerate() {
+        if row.iter().all(|&count| count == 0) {
+            map[id] = previous;
+        } else {
+            previous = map[id];
+        }
+    }
     (map, groups)
 }
 
@@ -907,13 +915,14 @@ fn remap_cluster_histograms(
     }
     let mut remapped = vec![0_u8; histograms.len()];
     let mut new_groups = vec![vec![0_usize; histograms[0].len()]; groups.len()];
+    let mut previous_group = 0_usize;
     for (id, row) in histograms.iter().enumerate() {
         let row_total = row.iter().sum::<usize>();
         if row_total == 0 {
-            remapped[id] = 0;
+            remapped[id] = previous_group as u8;
             continue;
         }
-        let mut best_group = 0_usize;
+        let mut best_group = previous_group;
         let mut best = f64::INFINITY;
         for (g, group) in groups.iter().enumerate() {
             let cost =
@@ -924,15 +933,16 @@ fn remap_cluster_histograms(
             }
         }
         remapped[id] = best_group as u8;
+        previous_group = best_group;
         for (dst, &src) in new_groups[best_group].iter_mut().zip(row) {
             *dst += src;
         }
     }
-    let mut compact = vec![u8::MAX; groups.len()];
+    let mut compact = vec![usize::MAX; groups.len()];
     let mut compact_groups = Vec::new();
     for (g, group) in new_groups.into_iter().enumerate() {
         if group.iter().any(|&count| count != 0) {
-            compact[g] = compact_groups.len() as u8;
+            compact[g] = compact_groups.len();
             compact_groups.push(group);
         }
     }
@@ -940,25 +950,257 @@ fn remap_cluster_histograms(
         return (vec![0; histograms.len()], groups);
     }
     for value in &mut remapped {
-        *value = compact[usize::from(*value)];
+        *value = compact[usize::from(*value)] as u8;
     }
     (remapped, compact_groups)
 }
 
 type Clusters = (Vec<u8>, Vec<Vec<usize>>);
 
-pub(super) fn cluster_histograms_variants(
-    histograms: Vec<Vec<usize>>,
-) -> (Clusters, Option<Clusters>) {
-    let (map, groups) = greedy_cluster_histograms(&histograms);
-    let alternate = if groups.len() > 1 {
-        let (remapped_map, remapped_groups) = remap_cluster_histograms(&histograms, groups.clone());
-        (remapped_map != map || remapped_groups != groups)
-            .then_some((remapped_map, remapped_groups))
+/// Agglomerative clustering modelled on upstream `BrotliClusterHistograms`:
+/// pre-cluster batches of 64 histograms, combine by population cost plus the
+/// context-map entropy reduction, then reassign every input histogram to its
+/// cheapest final cluster (zero rows inherit the previous row's cluster).
+fn combines_cluster_histograms(histograms: &[Vec<usize>]) -> Option<Clusters> {
+    use std::cmp::Reverse;
+    use std::collections::BinaryHeap;
+    #[derive(Clone, Copy)]
+    struct Pair {
+        delta: f64,
+        a: usize,
+        b: usize,
+        va: u32,
+        vb: u32,
+    }
+    impl PartialEq for Pair {
+        fn eq(&self, other: &Self) -> bool {
+            self.delta.to_bits() == other.delta.to_bits() && self.a == other.a && self.b == other.b
+        }
+    }
+    impl Eq for Pair {}
+    impl PartialOrd for Pair {
+        fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+            Some(self.cmp(other))
+        }
+    }
+    impl Ord for Pair {
+        fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+            self.delta
+                .total_cmp(&other.delta)
+                .then(self.a.cmp(&other.a))
+                .then(self.b.cmp(&other.b))
+        }
+    }
+    struct Group {
+        hist: Vec<usize>,
+        total: usize,
+        cost: f64,
+        size: usize,
+        members: Vec<usize>,
+    }
+    fn cluster_cost_diff(size_a: usize, size_b: usize) -> f64 {
+        let size_c = size_a + size_b;
+        let table = log2_table();
+        let a = size_a as f64 * fast_log2(size_a, table);
+        let b = size_b as f64 * fast_log2(size_b, table);
+        let c = size_c as f64 * fast_log2(size_c, table);
+        a + b - c
+    }
+    fn pair_delta(left: &Group, right: &Group, merged: f64) -> f64 {
+        0.5 * cluster_cost_diff(left.size, right.size) + merged - left.cost - right.cost
+    }
+    fn merge_batch(mut groups: Vec<Group>) -> Vec<Group> {
+        let n = groups.len();
+        if n <= 1 {
+            return groups;
+        }
+        let mut active = vec![true; n];
+        let mut version = vec![0_u32; n];
+        let mut heap: BinaryHeap<Reverse<Pair>> = BinaryHeap::new();
+        for a in 0..n {
+            for b in a + 1..n {
+                let merged = merged_population_cost(
+                    &groups[a].hist,
+                    &groups[b].hist,
+                    groups[a].total + groups[b].total,
+                );
+                let delta = pair_delta(&groups[a], &groups[b], merged);
+                if delta < 0.0 {
+                    heap.push(Reverse(Pair {
+                        delta,
+                        a,
+                        b,
+                        va: 0,
+                        vb: 0,
+                    }));
+                }
+            }
+        }
+        while let Some(Reverse(pair)) = heap.pop() {
+            let (a, b) = (pair.a, pair.b);
+            if !active[a] || !active[b] || version[a] != pair.va || version[b] != pair.vb {
+                continue;
+            }
+            let merged = merged_population_cost(
+                &groups[a].hist,
+                &groups[b].hist,
+                groups[a].total + groups[b].total,
+            );
+            let members = std::mem::take(&mut groups[b].members);
+            groups[a].members.extend(members);
+            groups[a].total += groups[b].total;
+            groups[a].cost = merged;
+            groups[a].size += groups[b].size;
+            let source = std::mem::take(&mut groups[b].hist);
+            for (dst, src) in groups[a].hist.iter_mut().zip(&source) {
+                *dst += *src;
+            }
+            active[b] = false;
+            version[a] += 1;
+            for (k, &is_active) in active.iter().enumerate() {
+                if k == a || !is_active {
+                    continue;
+                }
+                let (x, y) = if a < k { (a, k) } else { (k, a) };
+                let merged = merged_population_cost(
+                    &groups[x].hist,
+                    &groups[y].hist,
+                    groups[x].total + groups[y].total,
+                );
+                let delta = pair_delta(&groups[x], &groups[y], merged);
+                if delta < 0.0 {
+                    heap.push(Reverse(Pair {
+                        delta,
+                        a: x,
+                        b: y,
+                        va: version[x],
+                        vb: version[y],
+                    }));
+                }
+            }
+        }
+        groups
+            .into_iter()
+            .enumerate()
+            .filter(|(id, _)| active[*id])
+            .map(|(_, group)| group)
+            .collect()
+    }
+    let n = histograms.len();
+    if n == 0 {
+        return None;
+    }
+    let totals: Vec<usize> = histograms.iter().map(|row| row.iter().sum()).collect();
+    let mut groups: Vec<Group> = Vec::with_capacity(n);
+    for (id, row) in histograms.iter().enumerate() {
+        groups.push(Group {
+            hist: row.clone(),
+            total: totals[id],
+            cost: population_cost(row),
+            size: 1,
+            members: vec![id],
+        });
+    }
+    let mut next = Vec::with_capacity(groups.len());
+    while !groups.is_empty() {
+        let take = groups.len().min(64);
+        let chunk: Vec<Group> = groups.drain(..take).collect();
+        next.extend(merge_batch(chunk));
+    }
+    let groups = if next.len() > 1 {
+        merge_batch(next)
     } else {
-        None
+        next
     };
-    ((map, groups), alternate)
+    let cluster_count = groups.len();
+    let mut symbols = vec![0_usize; n];
+    for (index, group) in groups.iter().enumerate() {
+        for &member in &group.members {
+            symbols[member] = index;
+        }
+    }
+    let out_cost: Vec<f64> = groups
+        .iter()
+        .map(|group| population_cost(&group.hist))
+        .collect();
+    let histogram_len = histograms.first().map_or(0, Vec::len);
+    let out_hist: Vec<Vec<usize>> = groups.into_iter().map(|group| group.hist).collect();
+    let out_totals: Vec<usize> = out_hist
+        .iter()
+        .map(|histogram| histogram.iter().sum())
+        .collect();
+    let mut reassigned = vec![0_usize; n];
+    let mut previous = if n == 0 { 0 } else { symbols[0] };
+    for (id, row) in histograms.iter().enumerate() {
+        let mut best = previous;
+        let mut best_bits = if totals[id] == 0 {
+            0.0
+        } else {
+            merged_population_cost(row, &out_hist[best], totals[id] + out_totals[best])
+                - out_cost[best]
+        };
+        for cluster in 0..cluster_count {
+            if cluster == best {
+                continue;
+            }
+            let bits = if totals[id] == 0 {
+                0.0
+            } else {
+                merged_population_cost(row, &out_hist[cluster], totals[id] + out_totals[cluster])
+                    - out_cost[cluster]
+            };
+            if bits < best_bits {
+                best_bits = bits;
+                best = cluster;
+            }
+        }
+        reassigned[id] = best;
+        previous = best;
+    }
+    let mut rebuilt = vec![vec![0_usize; histogram_len]; cluster_count];
+    for (id, row) in histograms.iter().enumerate() {
+        let dst = &mut rebuilt[reassigned[id]];
+        for (target, &count) in dst.iter_mut().zip(row) {
+            *target += count;
+        }
+    }
+    let mut remap = vec![usize::MAX; cluster_count];
+    let mut out_groups = Vec::new();
+    let mut map = vec![0_u8; n];
+    for id in 0..n {
+        let cluster = reassigned[id];
+        if remap[cluster] == usize::MAX {
+            remap[cluster] = out_groups.len();
+            out_groups.push(rebuilt[cluster].clone());
+        }
+        map[id] = remap[cluster] as u8;
+    }
+    Some((map, out_groups))
+}
+
+pub(super) fn cluster_histograms_candidates(
+    histograms: Vec<Vec<usize>>,
+    include_pairwise: bool,
+) -> Vec<Clusters> {
+    let (map, groups) = greedy_cluster_histograms(&histograms);
+    let primary = (map, groups);
+    let mut candidates = vec![primary.clone()];
+    if primary.1.len() > 1 {
+        let (remapped_map, remapped_groups) =
+            remap_cluster_histograms(&histograms, primary.1.clone());
+        let remapped = (remapped_map, remapped_groups);
+        if remapped != primary {
+            candidates.push(remapped);
+        }
+    }
+    if include_pairwise
+        && histograms.len() <= 256
+        && let Some(combined) = combines_cluster_histograms(&histograms)
+        && !candidates.contains(&combined)
+    {
+        candidates.push(combined);
+    }
+    candidates
 }
 
 pub(super) fn cluster(histograms: Vec<Vec<usize>>) -> Option<(Vec<u8>, Vec<Vec<usize>>)> {
@@ -1129,6 +1371,16 @@ mod tests {
         move_to_front_transform, run_length_code_zeros, split_commands, split_contextual_literals,
         split_distances, split_literals,
     };
+
+    #[test]
+    fn combined_clustering_inherits_zero_context_and_canonicalizes() {
+        let histograms = vec![vec![5, 0, 0], vec![0, 0, 0], vec![0, 0, 0], vec![0, 4, 0]];
+        let (map, groups) = super::combines_cluster_histograms(&histograms).unwrap();
+        assert_eq!(map, vec![0, 0, 0, 1]);
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0][0], 5);
+        assert_eq!(groups[1][1], 4);
+    }
 
     #[test]
     fn greedy_splitter_keeps_uniform_literals_together() {
