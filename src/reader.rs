@@ -1,6 +1,6 @@
 use std::io::{self, BufRead, Read};
 
-use crate::{DecodeError, Decoder, Status};
+use crate::{DecodeError, Decoder, DecoderLimits, Status};
 
 /// A [`Read`] adapter that decodes one Brotli stream from a buffered reader.
 ///
@@ -20,17 +20,17 @@ use crate::{DecodeError, Decoder, Status};
 ///
 /// ```
 /// use std::io::{self, BufRead, Read};
-/// use brutli::{Decoder, DecoderReader};
+/// use brutli::{DecoderLimits, DecoderReader};
 ///
 /// fn read_frame(input: &mut impl BufRead, length: u64) -> io::Result<Vec<u8>> {
 ///     if length > 4 * 1024 * 1024 {
 ///         return Err(io::Error::new(io::ErrorKind::InvalidData, "frame too large"));
 ///     }
-///     let decoder = Decoder::with_limits(brutli::DecoderLimits {
+///     let limits = DecoderLimits {
 ///         max_output_size: 16 * 1024 * 1024,
 ///         max_window_bits: 22,
-///     });
-///     let mut reader = DecoderReader::with_decoder(input.take(length), decoder);
+///     };
+///     let mut reader = DecoderReader::with_limits(input.take(length), limits);
 ///     let mut message = Vec::new();
 ///     reader.read_to_end(&mut message)?;
 ///     if reader.into_inner().limit() != 0 {
@@ -65,6 +65,15 @@ impl<R> DecoderReader<R> {
         Self {
             inner,
             decoder: Decoder::new(),
+            status: Status::NeedInput,
+        }
+    }
+
+    /// Creates a reader with the same resource limits as [`Decoder::with_limits`].
+    pub fn with_limits(inner: R, limits: DecoderLimits) -> Self {
+        Self {
+            inner,
+            decoder: Decoder::with_limits(limits),
             status: Status::NeedInput,
         }
     }

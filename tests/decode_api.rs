@@ -192,6 +192,22 @@ fn one_shot_and_streaming_share_resource_limits() {
 }
 
 #[test]
+fn total_output_counts_only_successful_calls() {
+    let wire = compress(b"more than four bytes");
+    let mut decoder = Decoder::with_output_limit(4);
+    let first = decoder.process(&wire, &mut [0; 2]).unwrap();
+    assert_eq!(first.produced, 2);
+    let error = DecodeError::OutputLimitExceeded { limit: 4 };
+    assert_eq!(
+        decoder.process(&wire[first.consumed..], &mut [0; 8]),
+        Err(error)
+    );
+    assert_eq!(decoder.total_output(), first.produced);
+    assert_eq!(decoder.finish(&mut [0; 8]), Err(error));
+    assert_eq!(decoder.total_output(), first.produced);
+}
+
+#[test]
 fn exact_output_limit_distinguishes_done_from_overflow() {
     let source: Vec<u8> = (0..8192).map(|index| (index % 251) as u8).collect();
     let compressed = compress(&source);

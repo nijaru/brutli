@@ -82,8 +82,13 @@ fn read_adapter_reports_truncated_stream() {
 #[test]
 fn read_adapter_honors_configured_decoder_limit() {
     let source = Cursor::new(COMPRESSED);
-    let decoder = Decoder::with_output_limit(expected().len() - 1);
-    let mut reader = DecoderReader::with_decoder(source, decoder);
+    let mut reader = DecoderReader::with_limits(
+        source,
+        brutli::DecoderLimits {
+            max_output_size: expected().len() - 1,
+            max_window_bits: 24,
+        },
+    );
     let mut decoded = Vec::new();
 
     let error = reader.read_to_end(&mut decoded).unwrap_err();

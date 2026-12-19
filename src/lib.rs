@@ -140,7 +140,7 @@ impl Decoder {
     pub fn with_output_limit(limit: usize) -> Self {
         Self::with_limits(DecoderLimits {
             max_output_size: limit,
-            max_window_bits: 24,
+            max_window_bits: decode::RFC7932_MAX_WINDOW_BITS,
         })
     }
 
@@ -168,7 +168,8 @@ impl Decoder {
         }
     }
 
-    /// Returns the number of decoded bytes produced so far.
+    /// Returns the sum of `produced` from successful calls, excluding any bytes
+    /// written by a failing call.
     #[must_use]
     pub fn total_output(&self) -> usize {
         self.total_output
@@ -227,19 +228,22 @@ impl Decoder {
             .process(input, &mut output[..allowed_output])
             .map_err(map_core_error)?;
 
-        self.total_output = self
+        let total_output = self
             .total_output
             .checked_add(progress.produced)
             .ok_or(DecodeError::OutputSizeOverflow)?;
 
         match progress.status {
             Status::NeedInput if end_of_input => Err(DecodeError::UnexpectedEof),
-            Status::NeedOutput if self.output_limit == Some(self.total_output) => {
+            Status::NeedOutput if self.output_limit == Some(total_output) => {
                 Err(DecodeError::OutputLimitExceeded {
-                    limit: self.total_output,
+                    limit: total_output,
                 })
             }
-            _ => Ok(progress),
+            _ => {
+                self.total_output = total_output;
+                Ok(progress)
+            }
         }
     }
 }
@@ -270,7 +274,7 @@ impl Default for EncoderOptions {
     fn default() -> Self {
         Self {
             quality: 5,
-            window_bits: 22,
+            window_bits: encode::DEFAULT_WINDOW_BITS,
             mode: EncoderMode::Generic,
         }
     }
@@ -453,7 +457,7 @@ pub fn decompress(input: &[u8], max_output_size: usize) -> Result<Vec<u8>, Decod
         input,
         DecoderLimits {
             max_output_size,
-            max_window_bits: 24,
+            max_window_bits: decode::RFC7932_MAX_WINDOW_BITS,
         },
     )
 }

@@ -167,15 +167,8 @@ const DIRECT_DISTANCE_CODES: u16 = 4;
 const DIRECT_DISTANCE_ALPHABET_SIZE: u16 = BASE_DISTANCE_ALPHABET_SIZE + DIRECT_DISTANCE_CODES;
 
 pub(super) fn compress(input: &[u8]) -> Vec<u8> {
-    compress_with_options(
-        input,
-        EncoderOptions {
-            quality: 5,
-            window_bits: DEFAULT_WINDOW_BITS,
-            ..EncoderOptions::default()
-        },
-    )
-    .expect("the default RFC 7932 encoder options are valid")
+    compress_with_options(input, EncoderOptions::default())
+        .expect("the default RFC 7932 encoder options are valid")
 }
 
 pub(super) fn compress_with_options(

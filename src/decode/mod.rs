@@ -30,7 +30,7 @@ mod stream_header;
 mod tree_group;
 mod var_len_uint8;
 
-const RFC7932_MAX_WINDOW_BITS: u8 = 24;
+pub(super) const RFC7932_MAX_WINDOW_BITS: u8 = 24;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CoreError {
