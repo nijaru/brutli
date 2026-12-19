@@ -9,24 +9,6 @@ use super::history::{HistoryError, Output};
 use super::prefix_code::PrefixCode;
 use crate::dictionary::{self, DictionaryError};
 
-// Bulk decoding reserves enough input for every possible 15-bit literal code.
-// Refill the 64-bit reservoir without repeating bounds checks on the hot path.
-macro_rules! refill_bulk_word {
-    ($word:ident, $available:ident, $tail:ident) => {
-        if $available < 15 {
-            // SAFETY: callers of the bulk literal loops keep at least eight
-            // bytes in `tail` before every refill (see BulkReader budgets).
-            let next = u64::from_le(unsafe { $tail.as_ptr().cast::<u64>().read_unaligned() });
-            let advance = (63 - $available) / 8;
-            // SAFETY: `advance <= 7` and the invariant above keeps the slice
-            // nonempty past that offset.
-            $tail = unsafe { $tail.get_unchecked(advance as usize..) };
-            $word |= next << $available;
-            $available += advance * 8;
-        }
-    };
-}
-
 // Decode four bytes per loop iteration to amortize loop control in the
 // literal-heavy paths while keeping each code step sequential.
 macro_rules! decode_chunks4 {
@@ -536,8 +518,9 @@ impl CompressedBlock {
 #[derive(Clone, Copy)]
 enum SingleTree<'a> {
     None,
-    Full(super::prefix_code::FullTable<'a>),
+    FixedByte,
     Symbol(u8),
+    Full(super::prefix_code::FullTable<'a>),
 }
 
 struct LiteralBlock<'a> {
@@ -583,8 +566,23 @@ impl<'a> LiteralBlock<'a> {
                 output.fill(symbol);
                 bits
             }
+            SingleTree::FixedByte => Self::decode_fixed_bytes(output, bits),
             SingleTree::Full(table) => self.decode_single_table(output, bits, table),
         }
+    }
+
+    #[inline(always)]
+    fn decode_fixed_bytes<'b>(output: &mut [u8], mut bits: BulkReader<'b>) -> BulkReader<'b> {
+        // The reservoir reads LSB first. Reverse each code's bits but
+        // keep the four literals in wire order, even at a bit offset.
+        let (words, tail) = output.as_chunks_mut::<4>();
+        for word in words {
+            *word = (bits.extra(32) as u32).reverse_bits().to_be_bytes();
+        }
+        for byte in tail {
+            *byte = (bits.extra(8) as u8).reverse_bits();
+        }
+        bits
     }
 
     #[inline(always)]
@@ -594,6 +592,8 @@ impl<'a> LiteralBlock<'a> {
         };
         if let Some(symbol) = tree.single_symbol() {
             SingleTree::Symbol(symbol)
+        } else if tree.is_byte_alphabet() {
+            SingleTree::FixedByte
         } else if let Some(entry) = tree.full_table() {
             SingleTree::Full(entry)
         } else {
@@ -615,30 +615,13 @@ impl<'a> LiteralBlock<'a> {
     fn decode_single_table<'b>(
         &self,
         output: &mut [u8],
-        bits: BulkReader<'b>,
+        mut bits: BulkReader<'b>,
         table: super::prefix_code::FullTable<'_>,
     ) -> BulkReader<'b> {
-        let (mut word, mut available, mut tail) = bits.into_parts();
-        macro_rules! decode_one {
-            ($byte:expr) => {{
-                refill_bulk_word!(word, available, tail);
-                let (literal, n, _) = table.lookup(word as usize);
-                word >>= n;
-                available -= u32::from(n);
-                *$byte = literal as u8;
-            }};
-        }
-        let (chunks, remainder) = output.as_chunks_mut::<4>();
-        for chunk in chunks {
-            decode_one!(&mut chunk[0]);
-            decode_one!(&mut chunk[1]);
-            decode_one!(&mut chunk[2]);
-            decode_one!(&mut chunk[3]);
-        }
-        for byte in remainder {
-            decode_one!(byte);
-        }
-        BulkReader::from_parts(word, available, tail)
+        decode_chunks4!(output, byte, {
+            *byte = bits.table_symbol(table).0 as u8;
+        });
+        bits
     }
 
     #[inline(always)]
@@ -646,21 +629,14 @@ impl<'a> LiteralBlock<'a> {
         &self,
         output: &mut [u8],
         (prev, prev2): (u8, u8),
-        bits: BulkReader<'b>,
+        mut bits: BulkReader<'b>,
         tables: &[super::prefix_code::FullTable<'_>; 64],
     ) -> BulkReader<'b> {
-        let (mut word, mut available, mut tail) = bits.into_parts();
         let mut context = usize::from(self.mode.id(prev, prev2));
         if self.tagged {
             let mut second = self.mode.second_bits(prev);
             decode_chunks4!(output, byte, {
-                refill_bulk_word!(word, available, tail);
-                debug_assert!(context < 64);
-                // SAFETY: context ids are six-bit values by construction.
-                let table = unsafe { tables.get_unchecked(context) };
-                let (literal, n, next_second) = table.lookup(word as usize);
-                word >>= n;
-                available -= u32::from(n);
+                let (literal, next_second) = bits.table_symbol(tables[context]);
                 *byte = literal as u8;
                 context = usize::from((literal >> 8) as u8 | second);
                 second = next_second;
@@ -668,19 +644,13 @@ impl<'a> LiteralBlock<'a> {
         } else {
             let mut prev = prev;
             decode_chunks4!(output, byte, {
-                refill_bulk_word!(word, available, tail);
-                debug_assert!(context < 64);
-                // SAFETY: context ids are six-bit values by construction.
-                let table = unsafe { tables.get_unchecked(context) };
-                let (literal, n, _) = table.lookup(word as usize);
-                word >>= n;
-                available -= u32::from(n);
+                let (literal, _) = bits.table_symbol(tables[context]);
                 *byte = literal as u8;
                 context = usize::from(self.mode.id(*byte, prev));
                 prev = *byte;
             });
         }
-        BulkReader::from_parts(word, available, tail)
+        bits
     }
 
     // Only long runs amortize resolving all 64 contexts. Keep this scratch
@@ -699,22 +669,19 @@ impl<'a> LiteralBlock<'a> {
         if let Some(full_tables) = self.full_tables() {
             return self.decode_full(output, (prev, prev2), bits, &full_tables);
         }
-        let (mut word, mut available, mut tail) = bits.into_parts();
+        let mut bits = bits;
         let mut trees = [&self.trees[0]; 64];
         for (tree, &index) in trees.iter_mut().zip(self.map) {
             *tree = &self.trees[usize::from(index)];
         }
         let mut context = self.mode.id(prev, prev2);
         decode_chunks4!(output, byte, {
-            refill_bulk_word!(word, available, tail);
             let second = if self.tagged {
                 self.mode.second_bits(prev)
             } else {
                 0
             };
-            let (literal, n) = trees[usize::from(context)].lookup(word as usize);
-            word >>= n;
-            available -= u32::from(n);
+            let literal = bits.symbol(trees[usize::from(context)]);
             *byte = literal as u8;
             context = if self.tagged {
                 (literal >> 8) as u8 | second
@@ -723,7 +690,7 @@ impl<'a> LiteralBlock<'a> {
             };
             prev = *byte;
         });
-        BulkReader::from_parts(word, available, tail)
+        bits
     }
 
     #[inline(always)]
@@ -932,6 +899,45 @@ mod tests {
                 assert_eq!(
                     bulk_reader.peek16(&input[consumed..]),
                     reader.peek16(&input[cursor..])
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn fixed_byte_literals_preserve_following_bits_at_every_alignment() {
+        let input: [u8; 144] = std::array::from_fn(|i| (i * 73 + i / 5) as u8);
+        let tree = PrefixCode::from_code_lengths(&[8; 256]).unwrap();
+        let block = super::LiteralBlock {
+            mode: super::LiteralContextMode::Utf8,
+            tagged: false,
+            map: &[0; 64],
+            trees: std::slice::from_ref(&tree),
+        };
+        let single = block.resolve_single();
+        assert!(matches!(single, super::SingleTree::FixedByte));
+        for offset in 0..8 {
+            for length in 1..=super::MAX_BULK_LITERALS {
+                let mut reader = BitReader::default();
+                let mut bits = super::BulkReader::new(&reader, &input);
+                bits.extra(offset);
+                let mut output = [0; super::MAX_BULK_LITERALS];
+                let bits = block.decode_single(&mut output[..length], bits, single);
+                let mut consumed = input.len() - bits.finish(&mut reader);
+                reader.return_lookahead(0, &mut consumed);
+                let mut reference = BitReader::default();
+                let mut cursor = 0;
+                reference.read_bits(&input, &mut cursor, offset).unwrap();
+                for &byte in &output[..length] {
+                    assert_eq!(
+                        tree.decode(&mut reference, &input, &mut cursor),
+                        Some(u16::from(byte))
+                    );
+                }
+                assert_eq!(consumed, cursor);
+                assert_eq!(
+                    reader.peek16(&input[consumed..]),
+                    reference.peek16(&input[cursor..])
                 );
             }
         }

@@ -307,6 +307,13 @@ impl PrefixCode {
         }
     }
 
+    /// Eight-bit codes are consecutive in canonical order. If they span
+    /// both endpoints, every byte has its own bit-reversed wire code.
+    pub(super) fn is_byte_alphabet(&self) -> bool {
+        matches!(self, Self::Table(DecodeTable(entries))
+            if entries[0].bits() == 8 && entries[255].bits() == 8)
+    }
+
     /// Literal leaves need only eight symbol bits. Cache their contribution
     /// to the next context in the high byte, leaving branch offsets intact.
     pub(super) fn tag_literals(&mut self, mode: super::context::LiteralContextMode) {

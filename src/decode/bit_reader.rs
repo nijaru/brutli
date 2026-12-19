@@ -43,12 +43,15 @@ impl<'a> BulkReader<'a> {
         input_len.saturating_sub(8) / 2
     }
 
-    pub(super) fn into_parts(self) -> (u64, u32, &'a [u8]) {
-        (self.word, self.bits, self.tail)
-    }
-
-    pub(super) fn from_parts(word: u64, bits: u32, tail: &'a [u8]) -> Self {
-        Self { word, bits, tail }
+    #[inline(always)]
+    pub(super) fn table_symbol(&mut self, table: super::prefix_code::FullTable<'_>) -> (u16, u8) {
+        if self.bits < 15 {
+            self.refill();
+        }
+        let (symbol, n, second) = table.lookup(self.word as usize);
+        self.word >>= n;
+        self.bits -= u32::from(n);
+        (symbol, second)
     }
 
     pub(super) fn has_command(&self) -> bool {
@@ -89,16 +92,7 @@ impl<'a> BulkReader<'a> {
         use super::prefix_code::BulkTree;
         match tree {
             BulkTree::Single(symbol) => symbol,
-            BulkTree::Table(root) => {
-                if self.bits < 15 {
-                    self.refill();
-                }
-                let key = self.word as usize;
-                let (symbol, n, _) = root.lookup(key);
-                self.word >>= n;
-                self.bits -= u32::from(n);
-                symbol
-            }
+            BulkTree::Table(root) => self.table_symbol(root).0,
         }
     }
 
