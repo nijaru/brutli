@@ -34,8 +34,13 @@ fn reverse_low_bits(value: u16, bits: u32) -> usize {
 #[derive(Debug, Clone)]
 pub(super) enum PrefixCode {
     Single(u16),
-    Table { mask: usize, entries: Box<[Entry]> },
+    Table(DecodeTable),
 }
+
+// Only this module can construct a table. Every root and secondary slot
+// reachable by FullTable::lookup must be initialized and in bounds.
+#[derive(Debug, Clone)]
+pub(super) struct DecodeTable(Box<[Entry]>);
 
 /// Leaves store the symbol and total bit count. Branches store the offset
 /// and low six mask bits of a secondary table in the high byte of `mask`,
@@ -239,78 +244,38 @@ fn fill_entries(table: &mut [Entry], start: usize, stride: usize, raw: u32) {
     }
 }
 
+// Keep one pointer per context. Derive it from the entire allocation,
+// not a reference to the first entry: secondary tables follow the root.
 #[derive(Clone, Copy)]
-pub(super) struct TableRef<'a> {
-    mask: usize,
-    entries: &'a [Entry],
+pub(super) struct FullTable<'a> {
+    entries: *const Entry,
+    borrow: std::marker::PhantomData<&'a [Entry]>,
 }
 
-impl<'a> TableRef<'a> {
+impl<'a> FullTable<'a> {
     #[inline(always)]
-    pub(super) fn empty() -> Self {
+    fn new(DecodeTable(entries): &'a DecodeTable) -> Self {
+        debug_assert!(entries.len() > FULL_ROOT_MASK);
         Self {
-            mask: 0,
-            entries: &[],
+            entries: entries.as_ptr(),
+            borrow: std::marker::PhantomData,
         }
     }
 
     #[inline(always)]
-    pub(super) fn lookup_tagged(self, key: usize) -> (u16, u8, u8) {
-        let root = key & self.mask;
-        debug_assert!(root < self.entries.len());
-        // SAFETY: tables are complete prefix codes; `from_symbols` fills
-        // every reachable entry and `mask` covers the allocated root.
-        let mut entry = unsafe { *self.entries.get_unchecked(root) };
+    pub(super) fn lookup(self, key: usize) -> (u16, u8, u8) {
+        // SAFETY: both table constructors fill all 512 root slots. Only
+        // from_symbols creates branches, allocating mask + 1 entries at
+        // each branch offset. The borrow keeps both levels alive.
+        let mut entry = unsafe { *self.entries.add(key & FULL_ROOT_MASK) };
         if entry.is_branch() {
             let index =
                 usize::from(entry.value()) + ((key >> ROOT_BITS) & usize::from(entry.mask()));
-            debug_assert!(index < self.entries.len());
-            // SAFETY: branch offsets and masks address a secondary table
-            // entirely inside the same allocation.
-            entry = unsafe { *self.entries.get_unchecked(index) };
+            // SAFETY: the masked suffix selects a slot in that branch.
+            entry = unsafe { *self.entries.add(index) };
         }
         (entry.value(), entry.bits(), entry.second_bits())
     }
-}
-
-#[inline(always)]
-pub(super) fn lookup_full(root: &Entry, key: usize) -> (u16, u8, u8) {
-    let ptr = root as *const Entry;
-    // Entry is four bytes on every target: symbol/offset, bit count and
-    // context tag in the high nibble, then the secondary mask.
-    // SAFETY: callers pass the first entry of a complete full-root table;
-    // root and secondary indices stay inside its allocation, and unaligned
-    // reads tolerate a 2-byte-aligned allocation.
-    let mut raw = unsafe { ptr.add(key & FULL_ROOT_MASK).cast::<u32>().read_unaligned() };
-    if (raw >> 24) & 0x80 != 0 {
-        let index =
-            (raw & 0xffff) as usize + ((key >> ROOT_BITS) & (((raw >> 24) & 0x7f) as usize));
-        raw = unsafe { ptr.add(index).cast::<u32>().read_unaligned() };
-    }
-    let bits = (raw >> 16) as u8;
-    ((raw & 0xffff) as u16, bits & 0x0f, bits >> 4)
-}
-
-/// Look up a symbol in a full-root table without the literal context tag.
-///
-/// # Safety
-/// `root` must point to the first entry of a complete full-root table.
-#[inline(always)]
-pub(super) unsafe fn lookup_table(root: *const Entry, key: usize) -> (u16, u8) {
-    // SAFETY: callers pass the root of a complete full-root table; root and
-    // secondary offsets stay inside its allocation, as in `lookup_full`.
-    let mut raw = unsafe {
-        root.add(key & FULL_ROOT_MASK)
-            .cast::<u32>()
-            .read_unaligned()
-    };
-    if (raw >> 24) & 0x80 != 0 {
-        let index =
-            (raw & 0xffff) as usize + ((key >> ROOT_BITS) & (((raw >> 24) & 0x7f) as usize));
-        raw = unsafe { root.add(index).cast::<u32>().read_unaligned() };
-    }
-    let bits = (raw >> 16) as u8;
-    ((raw & 0xffff) as u16, bits & 0x0f)
 }
 
 // Resolve command and distance trees once per bulk run: full tables become a
@@ -318,8 +283,7 @@ pub(super) unsafe fn lookup_table(root: *const Entry, key: usize) -> (u16, u8) {
 #[derive(Clone, Copy)]
 pub(super) enum BulkTree<'a> {
     Single(u16),
-    Table(&'a Entry),
-    General(&'a PrefixCode),
+    Table(FullTable<'a>),
 }
 
 impl<'a> BulkTree<'a> {
@@ -327,10 +291,7 @@ impl<'a> BulkTree<'a> {
     pub(super) fn from_code(code: &'a PrefixCode) -> Self {
         match code {
             PrefixCode::Single(symbol) => Self::Single(*symbol),
-            PrefixCode::Table { mask, entries } if *mask == FULL_ROOT_MASK => {
-                Self::Table(entries.first().expect("full root table is nonempty"))
-            }
-            _ => Self::General(code),
+            PrefixCode::Table(entries) => Self::Table(FullTable::new(entries)),
         }
     }
 }
@@ -339,21 +300,10 @@ pub(super) const FULL_ROOT_MASK: usize = (1 << ROOT_BITS) - 1;
 
 impl PrefixCode {
     #[inline(always)]
-    pub(super) fn full_entry(&self) -> Option<&Entry> {
+    pub(super) fn full_table(&self) -> Option<FullTable<'_>> {
         match self {
-            Self::Table { mask, entries } if *mask == FULL_ROOT_MASK => entries.first(),
-            _ => None,
-        }
-    }
-
-    #[inline(always)]
-    pub(super) fn table_ref(&self) -> Option<TableRef<'_>> {
-        match self {
+            Self::Table(entries) => Some(FullTable::new(entries)),
             Self::Single(_) => None,
-            Self::Table { mask, entries } => Some(TableRef {
-                mask: *mask,
-                entries,
-            }),
         }
     }
 
@@ -365,7 +315,7 @@ impl PrefixCode {
                 let byte = *symbol as u8;
                 *symbol = u16::from_le_bytes([byte, mode.previous_bits(byte)]);
             }
-            Self::Table { entries, .. } => {
+            Self::Table(DecodeTable(entries)) => {
                 for entry in entries {
                     entry.tag_leaf(mode);
                 }
@@ -382,10 +332,7 @@ impl PrefixCode {
     pub(super) fn materialize_single(&mut self) {
         if let Self::Single(symbol) = *self {
             let entries = vec![Entry::zero_leaf(symbol); 1 << ROOT_BITS].into_boxed_slice();
-            *self = Self::Table {
-                mask: FULL_ROOT_MASK,
-                entries,
-            };
+            *self = Self::Table(DecodeTable(entries));
         }
     }
 
@@ -393,7 +340,7 @@ impl PrefixCode {
     pub(super) fn single_symbol(&self) -> Option<u8> {
         match self {
             Self::Single(symbol) => Some(*symbol as u8),
-            Self::Table { entries, .. } => entries
+            Self::Table(DecodeTable(entries)) => entries
                 .first()
                 .filter(|entry| entry.is_single())
                 .map(|entry| entry.value() as u8),
@@ -500,31 +447,16 @@ impl PrefixCode {
             fill_entries(table, start, stride, Entry::leaf(symbol, bits).raw());
         }
         debug_assert_eq!(offset, size);
-        Ok(Self::Table {
-            mask,
-            entries: entries.into_boxed_slice(),
-        })
+        Ok(Self::Table(DecodeTable(entries.into_boxed_slice())))
     }
 
     #[inline]
     pub(super) fn lookup(&self, key: usize) -> (u16, u8) {
         match self {
             Self::Single(symbol) => (*symbol, 0),
-            Self::Table { mask, entries } => {
-                let entries: &[Entry] = entries;
-                let root = key & mask;
-                debug_assert!(root < entries.len());
-                // SAFETY: tables are complete prefix codes; every bit pattern
-                // selects an entry written by `from_symbols`.
-                let mut entry = unsafe { *entries.get_unchecked(root) };
-                if entry.is_branch() {
-                    let index = usize::from(entry.value())
-                        + ((key >> ROOT_BITS) & usize::from(entry.mask()));
-                    debug_assert!(index < entries.len());
-                    // SAFETY: branch offsets and masks stay within the table.
-                    entry = unsafe { *entries.get_unchecked(index) };
-                }
-                (entry.value(), entry.bits())
+            Self::Table(entries) => {
+                let (value, bits, _) = FullTable::new(entries).lookup(key);
+                (value, bits)
             }
         }
     }
@@ -734,8 +666,22 @@ mod tests {
         );
     }
     #[test]
+    fn full_table_covers_every_key_at_maximum_depth() {
+        let mut lengths = [15; 16];
+        for (i, length) in lengths[..15].iter_mut().enumerate() {
+            *length = i as u8 + 1;
+        }
+        let code = PrefixCode::from_code_lengths(&lengths).unwrap();
+        let table = code.full_table().unwrap();
+        // Canonical codes are 0, 10, 110, ..., and finally fifteen ones.
+        for key in 0_usize..1 << 15 {
+            let symbol = key.trailing_ones() as usize;
+            assert_eq!(table.lookup(key), (symbol as u16, lengths[symbol], 0));
+        }
+    }
+
+    #[test]
     fn materialized_single_leaf_uses_no_input_bits() {
-        use super::lookup_full;
         use crate::decode::context::LiteralContextMode;
 
         let mode = LiteralContextMode::Utf8;
@@ -744,8 +690,8 @@ mod tests {
         code.tag_literals(mode);
 
         assert_eq!(code.single_symbol(), Some(0x41));
-        let root = code.full_entry().unwrap();
-        let (value, bits, second) = lookup_full(root, 0);
+        let root = code.full_table().unwrap();
+        let (value, bits, second) = root.lookup(0);
         assert_eq!(bits, 0);
         assert_eq!(value as u8, 0x41);
         assert_eq!((value >> 8) as u8, mode.previous_bits(0x41));

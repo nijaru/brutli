@@ -135,16 +135,21 @@ impl History {
         if distance == 0 || distance > self.distance_limit(start) {
             return Err(HistoryError::InvalidDistance);
         }
+        let remaining = output
+            .len()
+            .checked_sub(start)
+            .expect("copy starts within output");
         // A single masked word avoids a variable-length memmove for short
         // matches. The load may overlap the store, but every selected byte
         // must already exist in one contiguous source before we write.
-        if count <= 8 && distance >= count && distance <= start && output.len() - start >= 8 {
+        if count <= 8 && distance >= count && distance <= start && remaining >= 8 {
             // SAFETY: source `[start-distance, start-distance+count)` precedes
             // destination `[start, start+8)` in `output`, and both 8-byte
             // accesses fit inside the output slice.
             unsafe {
-                let source = output.as_ptr().add(start - distance).cast::<u64>();
-                let target = output.as_mut_ptr().add(start).cast::<u64>();
+                let base = output.as_mut_ptr();
+                let source = base.add(start - distance).cast::<u64>();
+                let target = base.add(start).cast::<u64>();
                 let value = u64::from_le(source.read_unaligned());
                 let old = u64::from_le(target.read_unaligned());
                 let mask = SHORT_COPY_MASKS_U64[count];
@@ -152,13 +157,14 @@ impl History {
             }
             return Ok(count);
         }
-        if count <= 16 && distance >= count && output.len() - start >= 16 {
+        if count <= 16 && distance >= count && remaining >= 16 {
             if distance <= start {
                 // SAFETY: source precedes destination and both 16-byte accesses
                 // fit inside `output`; the masked store preserves the suffix.
                 unsafe {
-                    let source = output.as_ptr().add(start - distance).cast::<u128>();
-                    let target = output.as_mut_ptr().add(start).cast::<u128>();
+                    let base = output.as_mut_ptr();
+                    let source = base.add(start - distance).cast::<u128>();
+                    let target = base.add(start).cast::<u128>();
                     let value = u128::from_le(source.read_unaligned());
                     let old = u128::from_le(target.read_unaligned());
                     #[cfg(target_arch = "x86_64")]
@@ -188,7 +194,7 @@ impl History {
         if (17..=64).contains(&count)
             && distance <= start
             && distance >= count
-            && output.len() - start >= count
+            && remaining >= count
         {
             // SAFETY: `start >= distance >= count` and `start + count <=
             // output.len()`, so source `[start-distance, start-distance+count)`
@@ -196,8 +202,9 @@ impl History {
             // Unaligned 16-byte copies cover the span with overlapping blocks;
             // any overlap repeats identical source bytes.
             unsafe {
-                let source = output.as_ptr().add(start - distance);
-                let target = output.as_mut_ptr().add(start);
+                let base = output.as_mut_ptr();
+                let source = base.add(start - distance);
+                let target = base.add(start);
                 if count <= 32 {
                     let head = source.cast::<u128>().read_unaligned();
                     let tail = source.add(count - 16).cast::<u128>().read_unaligned();

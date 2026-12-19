@@ -209,7 +209,7 @@ pub(crate) fn transform_into(
 #[inline(always)]
 pub(crate) fn copy_short(dst: &mut [u8], src: &[u8]) {
     let len = src.len();
-    debug_assert!(len <= 64 && dst.len() >= len);
+    assert!(len <= 64 && dst.len() >= len);
     if len == 0 {
         return;
     }

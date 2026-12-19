@@ -536,8 +536,7 @@ impl CompressedBlock {
 #[derive(Clone, Copy)]
 enum SingleTree<'a> {
     None,
-    Full(&'a super::prefix_code::Entry),
-    Table(super::prefix_code::TableRef<'a>),
+    Full(super::prefix_code::FullTable<'a>),
     Symbol(u8),
 }
 
@@ -585,32 +584,7 @@ impl<'a> LiteralBlock<'a> {
                 bits
             }
             SingleTree::Full(table) => self.decode_single_table(output, bits, table),
-            SingleTree::Table(table) => self.decode_single_ref(output, bits, table),
         }
-    }
-
-    #[inline(always)]
-    fn decode_single_ref<'b>(
-        &self,
-        output: &mut [u8],
-        bits: BulkReader<'b>,
-        table: super::prefix_code::TableRef<'a>,
-    ) -> BulkReader<'b> {
-        let (mut word, mut available, mut tail) = bits.into_parts();
-        for byte in output {
-            if available < 15 {
-                let next = u64::from_le_bytes(*tail.first_chunk().unwrap());
-                let advance = (63 - available) / 8;
-                tail = &tail[advance as usize..];
-                word |= next << available;
-                available += advance * 8;
-            }
-            let (literal, n, _) = table.lookup_tagged(word as usize);
-            word >>= n;
-            available -= u32::from(n);
-            *byte = literal as u8;
-        }
-        BulkReader::from_parts(word, available, tail)
     }
 
     #[inline(always)]
@@ -620,21 +594,19 @@ impl<'a> LiteralBlock<'a> {
         };
         if let Some(symbol) = tree.single_symbol() {
             SingleTree::Symbol(symbol)
-        } else if let Some(entry) = tree.full_entry() {
+        } else if let Some(entry) = tree.full_table() {
             SingleTree::Full(entry)
-        } else if let Some(table) = tree.table_ref() {
-            SingleTree::Table(table)
         } else {
             SingleTree::None
         }
     }
 
     #[inline(always)]
-    fn full_tables(&self) -> Option<[&'a super::prefix_code::Entry; 64]> {
-        let first = self.trees.first()?.full_entry()?;
+    fn full_tables(&self) -> Option<[super::prefix_code::FullTable<'a>; 64]> {
+        let first = self.trees.first()?.full_table()?;
         let mut tables = [first; 64];
         for (table, &index) in tables.iter_mut().zip(self.map) {
-            *table = self.trees[usize::from(index)].full_entry()?;
+            *table = self.trees[usize::from(index)].full_table()?;
         }
         Some(tables)
     }
@@ -644,14 +616,13 @@ impl<'a> LiteralBlock<'a> {
         &self,
         output: &mut [u8],
         bits: BulkReader<'b>,
-        table: &super::prefix_code::Entry,
+        table: super::prefix_code::FullTable<'_>,
     ) -> BulkReader<'b> {
-        use super::prefix_code::lookup_full;
         let (mut word, mut available, mut tail) = bits.into_parts();
         macro_rules! decode_one {
             ($byte:expr) => {{
                 refill_bulk_word!(word, available, tail);
-                let (literal, n, _) = lookup_full(table, word as usize);
+                let (literal, n, _) = table.lookup(word as usize);
                 word >>= n;
                 available -= u32::from(n);
                 *$byte = literal as u8;
@@ -676,9 +647,8 @@ impl<'a> LiteralBlock<'a> {
         output: &mut [u8],
         (prev, prev2): (u8, u8),
         bits: BulkReader<'b>,
-        tables: &[&super::prefix_code::Entry; 64],
+        tables: &[super::prefix_code::FullTable<'_>; 64],
     ) -> BulkReader<'b> {
-        use super::prefix_code::lookup_full;
         let (mut word, mut available, mut tail) = bits.into_parts();
         let mut context = usize::from(self.mode.id(prev, prev2));
         if self.tagged {
@@ -688,7 +658,7 @@ impl<'a> LiteralBlock<'a> {
                 debug_assert!(context < 64);
                 // SAFETY: context ids are six-bit values by construction.
                 let table = unsafe { tables.get_unchecked(context) };
-                let (literal, n, next_second) = lookup_full(table, word as usize);
+                let (literal, n, next_second) = table.lookup(word as usize);
                 word >>= n;
                 available -= u32::from(n);
                 *byte = literal as u8;
@@ -702,7 +672,7 @@ impl<'a> LiteralBlock<'a> {
                 debug_assert!(context < 64);
                 // SAFETY: context ids are six-bit values by construction.
                 let table = unsafe { tables.get_unchecked(context) };
-                let (literal, n, _) = lookup_full(table, word as usize);
+                let (literal, n, _) = table.lookup(word as usize);
                 word >>= n;
                 available -= u32::from(n);
                 *byte = literal as u8;
@@ -722,7 +692,6 @@ impl<'a> LiteralBlock<'a> {
         (mut prev, prev2): (u8, u8),
         bits: BulkReader<'b>,
     ) -> BulkReader<'b> {
-        use super::prefix_code::TableRef;
         match self.resolve_single() {
             SingleTree::None => {}
             tree => return self.decode_single(output, bits, tree),
@@ -731,66 +700,29 @@ impl<'a> LiteralBlock<'a> {
             return self.decode_full(output, (prev, prev2), bits, &full_tables);
         }
         let (mut word, mut available, mut tail) = bits.into_parts();
-        let mut tables = [TableRef::empty(); 64];
-        let mut all_tables = true;
-        for (table, &index) in tables.iter_mut().zip(self.map) {
-            match self.trees[usize::from(index)].table_ref() {
-                Some(resolved) => *table = resolved,
-                None => {
-                    all_tables = false;
-                    break;
-                }
-            }
+        let mut trees = [&self.trees[0]; 64];
+        for (tree, &index) in trees.iter_mut().zip(self.map) {
+            *tree = &self.trees[usize::from(index)];
         }
-        if !all_tables {
-            let mut trees = [&self.trees[0]; 64];
-            for (tree, &index) in trees.iter_mut().zip(self.map) {
-                *tree = &self.trees[usize::from(index)];
-            }
-            let mut context = self.mode.id(prev, prev2);
-            decode_chunks4!(output, byte, {
-                refill_bulk_word!(word, available, tail);
-                let second = if self.tagged {
-                    self.mode.second_bits(prev)
-                } else {
-                    0
-                };
-                let (literal, n) = trees[usize::from(context)].lookup(word as usize);
-                word >>= n;
-                available -= u32::from(n);
-                *byte = literal as u8;
-                context = if self.tagged {
-                    (literal >> 8) as u8 | second
-                } else {
-                    self.mode.id(*byte, prev)
-                };
-                prev = *byte;
-            });
-            return BulkReader::from_parts(word, available, tail);
-        }
-        let mut context = usize::from(self.mode.id(prev, prev2));
-        if self.tagged {
-            let mut second = self.mode.second_bits(prev);
-            decode_chunks4!(output, byte, {
-                refill_bulk_word!(word, available, tail);
-                let (literal, n, next_second) = tables[context & 63].lookup_tagged(word as usize);
-                word >>= n;
-                available -= u32::from(n);
-                *byte = literal as u8;
-                context = usize::from((literal >> 8) as u8 | second);
-                second = next_second;
-            });
-        } else {
-            decode_chunks4!(output, byte, {
-                refill_bulk_word!(word, available, tail);
-                let (literal, n, _) = tables[context & 63].lookup_tagged(word as usize);
-                word >>= n;
-                available -= u32::from(n);
-                *byte = literal as u8;
-                context = usize::from(self.mode.id(*byte, prev));
-                prev = *byte;
-            });
-        }
+        let mut context = self.mode.id(prev, prev2);
+        decode_chunks4!(output, byte, {
+            refill_bulk_word!(word, available, tail);
+            let second = if self.tagged {
+                self.mode.second_bits(prev)
+            } else {
+                0
+            };
+            let (literal, n) = trees[usize::from(context)].lookup(word as usize);
+            word >>= n;
+            available -= u32::from(n);
+            *byte = literal as u8;
+            context = if self.tagged {
+                (literal >> 8) as u8 | second
+            } else {
+                self.mode.id(*byte, prev)
+            };
+            prev = *byte;
+        });
         BulkReader::from_parts(word, available, tail)
     }
 
