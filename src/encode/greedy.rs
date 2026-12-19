@@ -33,6 +33,11 @@ const DUAL_PARSE_LIMIT: usize = 96 * 1024;
 // single insert with contextual literal trees beats match parsing.
 const LITERAL_ONLY_MIN_SIZE: usize = 512;
 const LITERAL_ONLY_MAX_SIZE: usize = 16 * 1024;
+// Wide-first quality 11 passes pay off when a non-UTF8 chunk is large enough
+// that the narrow first pass leaves too many matches undiscovered and skews
+// the reprice model for the wide pass. Smaller and text chunks keep the
+// faster narrow+wide trajectory.
+const WIDE_FIRST_Q11_MIN_SIZE: usize = 4 << 20;
 
 const NO_LITERAL_CONTEXT_MAP: [u8; 64] = [0; 64];
 const SIMPLE_UTF8_CONTEXT_MAP: [u8; 64] = [
@@ -150,6 +155,12 @@ struct SplitEncoding {
     literal_split: BlockSplitEncoding,
     command_split: BlockSplitEncoding,
     distance_split: BlockSplitEncoding,
+}
+
+/// Large non-UTF8 chunks start quality 11 with the wide refinement search so
+/// their first parse is already close to the final command distribution.
+fn uses_wide_q11_passes(chunk_length: usize, chunk: &[u8]) -> bool {
+    chunk_length >= WIDE_FIRST_Q11_MIN_SIZE && !super::is_mostly_utf8(chunk)
 }
 
 /// Builds the histograms, block splits, and prefix codes for the chunk
@@ -826,23 +837,18 @@ impl EncodingBundle {
     ) -> (Self, Option<[usize; 4]>) {
         let config = self.config;
         let small_input = input.len() <= DUAL_PARSE_LIMIT;
+        let chunk_length = input.len() - start;
+        let dual_parse = config.quality() == 11 && small_input;
         let passes: &[_] = match config.quality() {
             10 if small_input => &[optimal::Pass::Small],
             10 => &[optimal::Pass::Initial],
+            11 if uses_wide_q11_passes(chunk_length, &input[start..]) => {
+                &[optimal::Pass::Refine, optimal::Pass::Refine]
+            }
             11 => &[optimal::Pass::Initial, optimal::Pass::Refine],
             _ => return (self, None),
         };
-        let size = |bundle: &Self| {
-            let mut writer = BitWriter::default();
-            bundle.write_best(
-                &mut writer,
-                input,
-                is_last,
-                input.len() - start,
-                prefix_bits,
-            );
-            writer.bit_len()
-        };
+        let size = |bundle: &Self| bundle.best_body_bits(is_last, input.len() - start, prefix_bits);
         let prices = |bundle: &Self| {
             let mut costs = optimal::Costs::new(
                 &bundle.literal_frequencies,
@@ -868,9 +874,7 @@ impl EncodingBundle {
         let mut best = self;
         let mut bits = size(&best);
         let mut distances = None;
-        let dual_parse = config.quality() == 11 && small_input;
         let mut alternate_costs = None;
-        let chunk_length = input.len() - start;
         let literal_count: usize = best.literal_frequencies.iter().sum();
         let literal_only = if config.quality() >= 10
             && (LITERAL_ONLY_MIN_SIZE..=LITERAL_ONLY_MAX_SIZE).contains(&chunk_length)
@@ -912,7 +916,7 @@ impl EncodingBundle {
         } else {
             None
         };
-        for &pass in passes {
+        for (pass_index, &pass) in passes.iter().enumerate() {
             let (parse, ring) = optimal::parse(input, start, config, initial, &costs, pass);
             if parse.commands.is_empty() {
                 break;
@@ -941,7 +945,9 @@ impl EncodingBundle {
             }
             // Reprice before regional selection: block switches are indexed by
             // literal count, which is not stable across alternative parses.
-            if matches!(pass, optimal::Pass::Initial) && config.quality() == 11 {
+            if config.quality() == 11
+                && (matches!(pass, optimal::Pass::Initial) || pass_index + 1 < passes.len())
+            {
                 let plain = || {
                     optimal::Costs::new(
                         &candidate.literal_frequencies,
@@ -1063,6 +1069,26 @@ impl EncodingBundle {
             && self.commands.len() >= 512
             && command_symbols <= 96
             && distance_symbols <= 36
+    }
+
+    /// Exact body bit count chosen by `write_best` without serializing data.
+    fn best_body_bits(&self, is_last: bool, length: usize, prefix_bits: usize) -> usize {
+        let single_bits = self.single_body_bits(is_last, length);
+        let single_bytes = (prefix_bits + single_bits).div_ceil(8);
+        if let Some(encoding) = self.prepare_split() {
+            let mut writer = BitWriter::default();
+            if self
+                .write_split_header_and_trees(&mut writer, &encoding, is_last, length)
+                .is_some()
+            {
+                let split_bits = writer.bit_len() + self.split_data_bits(&encoding);
+                let split_bytes = (prefix_bits + split_bits).div_ceil(8);
+                if split_bytes < single_bytes {
+                    return split_bits;
+                }
+            }
+        }
+        single_bits
     }
 
     /// Include the already-written prefix when rounding candidates to bytes.
@@ -1497,8 +1523,9 @@ fn write_split_literal_range(
 mod tests {
     use super::super::{DEFAULT_WINDOW_BITS, EncoderConfig, MAX_META_BLOCK_SIZE, compress_stored};
     use super::{
-        COMPLEX_UTF8_CONTEXT_MAP, SIMPLE_UTF8_CONTEXT_MAP, choose_q5_literal_context,
-        compress_stream, stored_chunk_bits, try_compress, window_header_bits,
+        COMPLEX_UTF8_CONTEXT_MAP, SIMPLE_UTF8_CONTEXT_MAP, WIDE_FIRST_Q11_MIN_SIZE,
+        choose_q5_literal_context, compress_stream, stored_chunk_bits, try_compress,
+        uses_wide_q11_passes, window_header_bits,
     };
     use crate::decompress;
 
@@ -1538,6 +1565,19 @@ mod tests {
             brotli_decompressor::BrotliResult::ResultSuccess
         ));
         assert_eq!(&decoded[..info.decoded_size], input);
+    }
+
+    #[test]
+    fn wide_q11_passes_only_for_large_non_utf8_chunks() {
+        assert!(!uses_wide_q11_passes(
+            WIDE_FIRST_Q11_MIN_SIZE - 1,
+            b"\xff\xfe"
+        ));
+        assert!(!uses_wide_q11_passes(
+            WIDE_FIRST_Q11_MIN_SIZE,
+            b"mostly valid UTF-8 text with ASCII bytes"
+        ));
+        assert!(uses_wide_q11_passes(WIDE_FIRST_Q11_MIN_SIZE, b"\xff\xfe"));
     }
 
     #[test]
