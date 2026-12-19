@@ -66,6 +66,17 @@ matching bugs. Cover quality and window settings, arbitrary buffer splits,
 malformed streams, truncation and resource limits. Keep externally sourced
 corpora out of the package unless redistribution rights are clear.
 
-Before publication, verify the incremental and one-shot APIs, I/O adapters,
-error and limit semantics, and minimum supported Rust version. Fuzzing and
-adversarial corpus tests are release requirements.
+### Release checks
+
+- Run CI with the reference CLI installed. Check the library on the minimum
+  supported Rust version and run the full suite on stable ARM64 and x86-64.
+  Include incremental and one-shot APIs, I/O adapters and terminal errors.
+- Run the [fuzz workflow](.github/workflows/fuzz.yml) manually on the candidate.
+  Push runs skip Miri. Replay known malformed and adversarial inputs and
+  investigate any crash, timeout or disagreement with an independent codec.
+- Compare the candidate with the previous accepted revision using the
+  [benchmark suites and RSS probe](README.md#benchmarks). Record revisions,
+  compiler, CPU and settings. Include the full BinAST file for q11 memory:
+  the timed slices are too short to exercise the large binary search.
+- Inspect `cargo package --list` for missing sources and unintended fixtures.
+  Publication remains disabled in `Cargo.toml`.
