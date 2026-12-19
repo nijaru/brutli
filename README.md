@@ -192,4 +192,7 @@ script also times file I/O and startup.
 
 ## License
 
-MIT
+Brutli is [MIT licensed](LICENSE). The RFC 7932 static dictionary and code
+derived from [Google Brotli](https://github.com/google/brotli) are covered
+by the [Brotli Authors’ MIT notice](LICENSE-BROTLI). Test and benchmark
+[fixtures](benches/fixtures/real/README.md) retain their respective licenses.
