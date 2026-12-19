@@ -881,7 +881,10 @@ impl CommandState {
     fn emit_dictionary(&mut self, output: &mut [u8], offset: usize, end: usize) -> usize {
         let produced = (end - offset).min(output.len());
         let next = offset + produced;
-        output[..produced].copy_from_slice(&self.dictionary_output[offset..next]);
+        dictionary::copy_short(
+            &mut output[..produced],
+            &self.dictionary_output[offset..next],
+        );
         self.phase = if next == end {
             Phase::Command(None)
         } else {

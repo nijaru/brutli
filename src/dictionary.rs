@@ -40,6 +40,55 @@ const TRANSFORMS: [u8; 363] = [
 ];
 
 const TRANSFORM_COUNT: usize = TRANSFORMS.len() / 3;
+
+#[derive(Clone, Copy)]
+struct TransformInfo {
+    prefix: [u8; 8],
+    prefix_len: u8,
+    suffix: [u8; 8],
+    suffix_len: u8,
+    kind: u8,
+}
+
+const TRANSFORM_INFO: [TransformInfo; TRANSFORM_COUNT] = {
+    let mut infos = [TransformInfo {
+        prefix: [0; 8],
+        prefix_len: 0,
+        suffix: [0; 8],
+        suffix_len: 0,
+        kind: 0,
+    }; TRANSFORM_COUNT];
+    let mut index = 0;
+    while index < TRANSFORM_COUNT {
+        let base = index * 3;
+        let prefix_start = PREFIX_SUFFIX_MAP[TRANSFORMS[base] as usize] as usize;
+        let prefix_len = PREFIX_SUFFIX[prefix_start] as usize;
+        let suffix_start = PREFIX_SUFFIX_MAP[TRANSFORMS[base + 2] as usize] as usize;
+        let suffix_len = PREFIX_SUFFIX[suffix_start] as usize;
+        let mut prefix = [0_u8; 8];
+        let mut suffix = [0_u8; 8];
+        let mut i = 0;
+        while i < prefix_len {
+            prefix[i] = PREFIX_SUFFIX[prefix_start + 1 + i];
+            i += 1;
+        }
+        let mut i = 0;
+        while i < suffix_len {
+            suffix[i] = PREFIX_SUFFIX[suffix_start + 1 + i];
+            i += 1;
+        }
+        infos[index] = TransformInfo {
+            prefix,
+            prefix_len: prefix_len as u8,
+            suffix,
+            suffix_len: suffix_len as u8,
+            kind: TRANSFORMS[base + 1],
+        };
+        index += 1;
+    }
+    infos
+};
+
 const IDENTITY: u8 = 0;
 const UPPERCASE_FIRST: u8 = 10;
 const UPPERCASE_ALL: u8 = 11;
@@ -108,12 +157,17 @@ pub(crate) fn transform_into(
         return Err(DictionaryError::Transform);
     }
 
-    let word = word(copy_length, word_index).ok_or(DictionaryError::Word)?;
+    let word_offset = OFFSETS_BY_LENGTH[copy_length] + word_index * copy_length;
+    let word = DICTIONARY
+        .get(word_offset..word_offset + copy_length)
+        .ok_or(DictionaryError::Word)?;
 
-    let base = transform_index * 3;
-    let prefix = affix(TRANSFORMS[base])?;
-    let transform_type = TRANSFORMS[base + 1];
-    let suffix = affix(TRANSFORMS[base + 2])?;
+    let info = TRANSFORM_INFO
+        .get(transform_index)
+        .ok_or(DictionaryError::Transform)?;
+    let prefix = &info.prefix[..usize::from(info.prefix_len)];
+    let transform_type = info.kind;
+    let suffix = &info.suffix[..usize::from(info.suffix_len)];
 
     let (start, end) = match transform_type {
         1..=9 => (0, word.len().saturating_sub(usize::from(transform_type))),
@@ -129,9 +183,9 @@ pub(crate) fn transform_into(
     let word_start = prefix.len();
     let word_end = word_start + transformed_word.len();
     let len = word_end + suffix.len();
-    output[..word_start].copy_from_slice(prefix);
-    output[word_start..word_end].copy_from_slice(transformed_word);
-    output[word_end..len].copy_from_slice(suffix);
+    copy_short(&mut output[..word_start], prefix);
+    copy_short(&mut output[word_start..word_end], transformed_word);
+    copy_short(&mut output[word_end..len], suffix);
 
     match transform_type {
         UPPERCASE_FIRST if word_start != word_end => {
@@ -149,16 +203,33 @@ pub(crate) fn transform_into(
     Ok(len)
 }
 
-fn affix(id: u8) -> Result<&'static [u8], DictionaryError> {
-    let start = usize::from(
-        *PREFIX_SUFFIX_MAP
-            .get(usize::from(id))
-            .ok_or(DictionaryError::Transform)?,
-    );
-    let length = usize::from(*PREFIX_SUFFIX.get(start).ok_or(DictionaryError::Transform)?);
-    PREFIX_SUFFIX
-        .get(start + 1..start + 1 + length)
-        .ok_or(DictionaryError::Transform)
+// Prefix, word, suffix and transformed output copies are at most 37 bytes.
+// Fixed-width overlapping copies avoid libc memmove calls for every word.
+#[inline(always)]
+pub(crate) fn copy_short(dst: &mut [u8], src: &[u8]) {
+    let len = src.len();
+    debug_assert!(len <= 64 && dst.len() >= len);
+    if len >= 16 {
+        dst[..16].copy_from_slice(&src[..16]);
+        dst[len - 16..len].copy_from_slice(&src[len - 16..len]);
+        if len > 32 {
+            dst[16..32].copy_from_slice(&src[16..32]);
+            if len > 48 {
+                dst[32..48].copy_from_slice(&src[32..48]);
+            }
+        }
+    } else if len >= 8 {
+        dst[..8].copy_from_slice(&src[..8]);
+        dst[len - 8..len].copy_from_slice(&src[len - 8..len]);
+    } else if len >= 4 {
+        dst[..4].copy_from_slice(&src[..4]);
+        dst[len - 4..len].copy_from_slice(&src[len - 4..len]);
+    } else if len >= 2 {
+        dst[..2].copy_from_slice(&src[..2]);
+        dst[len - 2..len].copy_from_slice(&src[len - 2..len]);
+    } else if len == 1 {
+        dst[0] = src[0];
+    }
 }
 
 fn uppercase_at(word: &mut [u8], offset: usize) -> usize {
@@ -189,6 +260,17 @@ mod tests {
 
     fn distance(word_index: usize, transform_index: usize, max_backward: usize) -> usize {
         max_backward + 1 + (transform_index << 10) + word_index
+    }
+
+    #[test]
+    fn short_copy_matches_exact_copy_for_every_supported_length() {
+        for len in 0..=64 {
+            let src: Vec<u8> = (0..len).map(|index| (index * 37 + 11) as u8).collect();
+            let mut dst = [0xa5_u8; 64];
+            super::copy_short(&mut dst[..len], &src);
+            assert_eq!(&dst[..len], src.as_slice());
+            assert!(dst[len..].iter().all(|&byte| byte == 0xa5));
+        }
     }
 
     #[test]
