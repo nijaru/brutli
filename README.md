@@ -1,121 +1,126 @@
 # brutli
 
-Brutli is a native Rust implementation of RFC 7932.
-The [design goal](DESIGN.md) is to compete with the fastest Brotli decoders
-and compress to fewer bytes at comparable speeds.
+Brutli compresses and decompresses [Brotli (RFC 7932)](https://www.rfc-editor.org/rfc/rfc7932)
+streams in native Rust. It requires Rust 1.98 or newer and `std`, with no
+runtime dependencies or C library.
 
-**Experimental.** Both encoding and decoding support one-shot and incremental
-use. Brutli is not ready for production, does not implement RFC 9841, and is
-not a drop-in replacement for `rust-brotli`.
+**Experimental and unpublished.** The API may change. Brutli isn't ready for
+production use. It doesn't implement RFC 9841 or aim for source compatibility
+with `rust-brotli`.
 
-## Install
+## Quick start
 
-Brutli requires Rust 1.98 or newer and `std`. The crate is not published.
-Depend on the Git repository (or a local path):
+Add the Git dependency to `Cargo.toml`:
 
 ```toml
 [dependencies]
 brutli = { git = "https://github.com/nijaru/brutli" }
 ```
 
-## Decoding
-
-The one-shot API requires a maximum decoded size and rejects trailing bytes
-after the Brotli stream:
+For a complete buffer, `decompress` requires an output limit in bytes. It
+rejects truncated streams and any trailing bytes after the first stream.
 
 ```rust
-let compressed = brutli::compress(b"Brotli data");
-let decoded = brutli::decompress(&compressed, 16 * 1024 * 1024)?;
+fn main() -> Result<(), brutli::DecodeError> {
+    let message = b"Hello, Brotli!";
+    let wire = brutli::compress(message);
+    let decoded = brutli::decompress(&wire, 1024)?;
+    assert_eq!(decoded, message);
+    Ok(())
+}
 ```
 
-For incremental decoding, `Decoder` exposes output/window limits and explicit
-`process` / `finish` calls:
+## Reading one stream from a larger message
+
+Use `DecoderReader` with a `BufRead` source. Unlike `decompress`, it stops
+at the end of the first stream and leaves the next bytes in the buffered
+reader. Recover that reader with `into_inner`.
 
 ```rust
-use brutli::Decoder;
+use brutli::{DecoderLimits, DecoderReader};
+use std::io::{self, Read};
 
-let limits = brutli::DecoderLimits {
-    max_output_size: 16 * 1024 * 1024,
-    max_window_bits: 22,
-};
-let mut decoder = Decoder::with_limits(limits);
-let mut output = [0_u8; 8192];
-let progress = decoder.process(&compressed, &mut output)?;
+fn main() -> io::Result<()> {
+    let mut wire = brutli::compress(b"first message");
+    wire.extend_from_slice(b"next message");
+
+    let limits = DecoderLimits {
+        max_output_size: 16 * 1024 * 1024,
+        max_window_bits: 22,
+    };
+    let mut reader = DecoderReader::with_limits(wire.as_slice(), limits);
+    let mut decoded = Vec::new();
+    reader.read_to_end(&mut decoded)?;
+    assert_eq!(decoded, b"first message");
+    assert_eq!(reader.into_inner(), b"next message");
+    Ok(())
+}
 ```
 
-Use `brutli::decompress_with_limits(&compressed, limits)` to apply the same
-limits in a one-shot call. For streaming, advance by `progress.consumed` and use only `output[..progress.produced]`.
-Supply more input on `NeedInput` and a fresh output slice on `NeedOutput`.
-After supplying all input, call `finish` until `Done` unless `process`
-already returned `Done`. Decode errors are terminal.
+The same limits work with `decompress_with_limits` and `Decoder::with_limits`.
+Here, 16 MiB bounds decoded output across all calls. The decoder rejects a
+stream requesting a window larger than 22 bits, even if its output is small.
+A 22-bit window allows up to 4 MiB of history.
 
-`DecoderReader<R>` implements `std::io::Read` for `R: BufRead`. It stops at the
-end of the first Brotli stream and preserves buffered trailing bytes:
+`Decoder::new` and `DecoderReader::new` leave output unbounded. For untrusted
+input, set limits and budget separately for decoding tables, caller buffers,
+concurrent streams and CPU time. For length-delimited frames, also check the
+compressed length and require the stream to end at the frame boundary. The
+[`DecoderReader` example](src/reader.rs) shows how to use `Read::take` for
+this. Set I/O deadlines on the underlying transport.
 
-```rust
-use std::io::{Cursor, Read};
+## Choosing encoder settings
 
-let decoder = brutli::Decoder::with_limits(limits);
-let mut reader = brutli::DecoderReader::with_decoder(Cursor::new(&compressed), decoder);
-let mut decoded = Vec::new();
-reader.read_to_end(&mut decoded)?;
-```
-
-`Decoder::new` and `DecoderReader::new` leave decoded output unbounded. Use a
-configured decoder for untrusted input. In the example above, the 16 MiB
-output limit counts decoded bytes across calls. The window limit of 22 lets
-the decoder grow its history buffer to 4 MiB (`2^22` bytes). These limits
-don't cap total memory or CPU time. Budget separately for decoding tables,
-caller buffers and concurrent streams.
-
-For length-delimited messages, check the compressed length before decoding
-and require the stream to end exactly at the frame boundary. See the
-[`DecoderReader` example](src/reader.rs) for how to combine `Read::take`
-with decoder limits. Set I/O deadlines separately on the underlying transport.
-
-## Encoding
-
-The default one-shot encoder uses quality 5 and `WBITS=22`:
-
-```rust
-let compressed = brutli::compress(b"Brotli data");
-let compressed = brutli::compress_with_quality(b"Brotli data", 11)?;
-```
-
-`compress_with_options` accepts `EncoderOptions`:
+`compress` defaults to quality 5, a 22-bit window and generic mode. Use
+`compress_with_quality` to change just the quality, or set all three options:
 
 ```rust
 use brutli::{EncoderMode, EncoderOptions, compress_with_options};
 
-let compressed = compress_with_options(
-    b"Brotli data",
-    EncoderOptions {
+fn main() -> Result<(), brutli::EncodeError> {
+    let options = EncoderOptions {
         quality: 10,
         window_bits: 22,
         mode: EncoderMode::Generic,
-    },
-)?;
+    };
+    let wire = compress_with_options(b"Hello, Brotli!", options)?;
+    println!("{} compressed bytes", wire.len());
+    Ok(())
+}
 ```
 
-Both `Encoder::process` and `Decoder::process` return progress counts and a
-`Status` (decoding can also return an error). **Input may be partially
-consumed.** On `NeedOutput`, pass the unconsumed suffix again with fresh
-output space. The encoder drains queued bytes before accepting another
-chunk, so a slow consumer doesn't queue the entire stream.
+Window sizes range from 10 to 24 bits. Higher quality generally trades
+encoding time and memory for smaller output. Compare both on your own data.
 
-Once all input has been consumed, call `finish` until it returns `Done`.
-The first encoder `finish` closes input, even if output is still queued.
-The encoder accepts qualities `0..=11` and window bits `10..=24`.
-
-Qualities 0 and 1 use independent match searches per fragment. Qualities
-2–9 use greedy parsing; qualities 6–9 widen the match search and
-recent-distance probes incrementally, trading memory and time for smaller
-output. Qualities 10 and 11 spend more time and memory searching for cheaper
-command sequences and adapting literal trees to the input. Quality 11 uses a wide search on the second
-pass and, for large non-text chunks, on the first pass too.
+| Quality | Search strategy |
+| --- | --- |
+| 0–1 | Search each fragment independently. |
+| 2–9 | Parse greedily, widening the search at qualities 6–9. |
+| 10–11 | Compare alternative command sequences and adapt literal trees to the input. Quality 11 refines the parse with a wider search. |
 
 `EncoderMode::Font` changes distance coding at quality 4 and above.
 `Text` and `Generic` currently use the same settings.
+
+## Incremental encoding and decoding
+
+Use `Encoder` or `Decoder` when you control the input and output buffers.
+Both report `Progress`. After each successful call, advance the input by
+`consumed` and use only the first `produced` output bytes. **Input may be
+partially consumed**, even when encoding.
+
+| Status | Next step |
+| --- | --- |
+| `NeedInput` | Supply more input, or call `finish` at EOF. |
+| `NeedOutput` | Provide fresh output space and resubmit the unconsumed input. If already finishing, call `finish` again. |
+| `Done` | Stop. Any unconsumed decoder input belongs to the caller. |
+
+Once the encoder has consumed all input, call `finish` until `Done`. The
+first call closes input even if output is still queued. See the
+[streaming encoder example](src/lib.rs) for a complete loop.
+
+Decoding can reach `Done` before EOF. Otherwise call `finish` at EOF so the
+decoder can report truncation. Decode errors are terminal. Discard output
+from a failed call; `Decoder::total_output` counts only successful calls.
 
 ## Validation
 
@@ -127,7 +132,8 @@ cargo clippy --all-targets --all-features -- -D warnings
 The test suite includes reference differential tests, malformed and truncated
 input cases, history-window wrap tests, and encoder interoperability checks. A
 C CLI round-trip test runs when the `brotli` executable is installed; CI
-installs it. Fuzz targets for decoding and encoder round trips are in `fuzz/`.
+builds Google Brotli 1.2.1. See the [release checks](DESIGN.md#release-checks)
+for the extended streaming matrix, interoperability campaign and fuzz workflow.
 
 ## Benchmarks
 

@@ -1,9 +1,9 @@
 # Brutli design
 
-Brutli aims to make native Rust competitive with the best Brotli codecs. For
-RFC 7932, the targets are faster decoding of the same streams and smaller
-encoded output at a given throughput. Google Brotli and rust-brotli are
-baselines, not architectures to reproduce. RFC 9841 is out of scope for now.
+Brutli targets RFC 7932 in native Rust. Evaluate changes against the previous
+Brutli revision, balancing throughput, compressed size, peak memory and
+maintainability. Google Brotli and rust-brotli provide comparisons, not
+performance thresholds. RFC 9841 is out of scope for now.
 
 ## How to judge a change
 
@@ -96,5 +96,19 @@ corpora out of the package unless redistribution rights are clear.
   [benchmark suites and RSS probe](README.md#benchmarks). Record revisions,
   compiler, CPU and settings. Include the full BinAST file for q11 memory:
   the timed slices are too short to exercise the large binary search.
-- Inspect `cargo package --list` for missing sources and unintended fixtures.
-  Publication remains disabled in `Cargo.toml`.
+- From a clean checkout, inspect `cargo package --list` for missing sources
+  and unintended fixtures. Check that `LICENSE` and `LICENSE-BROTLI` are
+  present. Run `cargo package`, then test the extracted crate rather than
+  relying on the checkout. For 0.0.1 with Cargo's default target directory:
+
+  ```sh
+  cd target/package/brutli-0.0.1
+  cargo +1.98.0 check --locked --lib
+  cargo test --locked --all-features
+  cargo test --locked --release --test stream_matrix -- --ignored
+  RUSTDOCFLAGS='-D warnings' cargo doc --locked --no-deps --all-features
+  ```
+
+Publication is disabled in `Cargo.toml`. Before publishing, update the README
+installation instructions and repeat package verification on the exact
+release revision.
