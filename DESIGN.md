@@ -75,7 +75,11 @@ corpora out of the package unless redistribution rights are clear.
   it checks every quality and window with rust-brotli streams and all three
   Brutli encoder modes against an independent decoder.
 - Run the [fuzz workflow](.github/workflows/fuzz.yml) manually on the candidate.
-  Push runs skip Miri. Replay known malformed and adversarial inputs and
+  Push runs skip Miri and the million-stream interoperability campaign.
+  To replay both fixed seeds locally, run
+  `cargo test --release --test valid_campaign -- --ignored --nocapture`.
+  This checks valid streams, not malformed input handling.
+  Replay known malformed and adversarial inputs and
   investigate any crash, timeout or disagreement with an independent codec.
 - Compare the candidate with the previous accepted revision using the
   [benchmark suites and RSS probe](README.md#benchmarks). Record revisions,

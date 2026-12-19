@@ -19,6 +19,16 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  interoperability:
+    if: github.event_name != 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Check one million valid incremental streams
+        run: cargo test --release --test valid_campaign -- --ignored --nocapture
+
   miri:
     if: github.event_name != 'push'
     runs-on: ubuntu-latest
