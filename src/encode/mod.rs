@@ -73,7 +73,7 @@ fn parse_utf8_length(input: &[u8]) -> (usize, bool) {
 }
 
 use bit_writer::BitWriter;
-use command::{ExplicitCommand, InsertCommand};
+use command::ExplicitCommand;
 use prefix_code::{
     PrefixEncoding, write_simple_prefix_code, write_simple_symbol, write_var_len_u8,
 };
@@ -310,7 +310,7 @@ fn try_simple_compressed(input: &[u8], config: EncoderConfig) -> Option<Vec<u8>>
     }
 
     let symbols = simple_literal_alphabet(input)?;
-    let command = InsertCommand::for_length(input.len());
+    let command = ExplicitCommand::for_tail(input.len());
 
     let mut writer = BitWriter::default();
     write_window_bits(&mut writer, config.window_bits());
@@ -349,7 +349,7 @@ fn try_general_literal_compressed(input: &[u8], config: EncoderConfig) -> Option
     if literal_code.data_bits(&frequencies) >= input.len().saturating_mul(8) {
         return None;
     }
-    let command = InsertCommand::for_length(input.len());
+    let command = ExplicitCommand::for_tail(input.len());
 
     let mut writer = BitWriter::default();
     write_window_bits(&mut writer, config.window_bits());

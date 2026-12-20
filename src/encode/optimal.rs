@@ -7,7 +7,7 @@
 mod discovery;
 
 use super::EncoderConfig;
-use super::command::{InsertCommand, InsertEncoding};
+use super::command::{ExplicitCommand, InsertEncoding};
 use super::distance::{DistanceCode, RecentDistances};
 use super::hash_tree::TreeMatch;
 use super::match_finder::{MatchCommand, Parse};
@@ -92,7 +92,7 @@ impl Costs {
         if length == 0 {
             return 0;
         }
-        let cmd = InsertCommand::for_length(length);
+        let cmd = ExplicitCommand::for_tail(length);
         self.commands[usize::from(cmd.symbol)] + BIT * i64::from(cmd.extra_bit_count())
     }
 }

@@ -38,7 +38,7 @@
 //!   cross upstream's internal 64 KiB merge-block search restart points.
 
 use super::bit_writer::BitWriter;
-use super::command::{ExplicitCommand, InsertCommand};
+use super::command::ExplicitCommand;
 use super::distance::{DistanceCode, RecentDistances, alphabet_size};
 use super::greedy::{seed_empty_histogram, stored_chunk_bits};
 use super::match_length;
@@ -120,9 +120,20 @@ const MIN_TABLE_BITS: u32 = 8;
 /// insert-only (a `copy_len` of zero).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct FragmentCommand {
-    insert_len: usize,
-    copy_len: usize,
-    distance: usize,
+    insert_len: u32,
+    copy_len: u32,
+    distance: u32,
+}
+
+impl FragmentCommand {
+    // All three fields are bounded by a fragment (at most 1 << 24 bytes).
+    fn new(insert_len: usize, copy_len: usize, distance: usize) -> Self {
+        Self {
+            insert_len: insert_len as u32,
+            copy_len: copy_len as u32,
+            distance: distance as u32,
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -329,11 +340,7 @@ fn parse_fragment<const MIN_MATCH: usize>(
     // Upstream parses only blocks of at least the window gap; smaller
     // blocks are pure literal tails.
     if block_size < WINDOW_GAP {
-        commands.push(FragmentCommand {
-            insert_len: block_size,
-            copy_len: 0,
-            distance: 0,
-        });
+        commands.push(FragmentCommand::new(block_size, 0, 0));
         return commands;
     }
 
@@ -401,11 +408,11 @@ fn parse_fragment<const MIN_MATCH: usize>(
                 end - position - MIN_MATCH,
             );
         let distance = position - candidate;
-        commands.push(FragmentCommand {
-            insert_len: position - next_emit,
-            copy_len: matched,
+        commands.push(FragmentCommand::new(
+            position - next_emit,
+            matched,
             distance,
-        });
+        ));
         position += matched;
         next_emit = position;
         last_distance = Some(distance);
@@ -431,11 +438,7 @@ fn parse_fragment<const MIN_MATCH: usize>(
                     end - position - MIN_MATCH,
                 );
             let distance = position - chain_candidate;
-            commands.push(FragmentCommand {
-                insert_len: 0,
-                copy_len: matched,
-                distance,
-            });
+            commands.push(FragmentCommand::new(0, matched, distance));
             last_distance = Some(distance);
             position += matched;
             next_emit = position;
@@ -455,11 +458,7 @@ fn parse_fragment<const MIN_MATCH: usize>(
     }
 
     if next_emit < end {
-        commands.push(FragmentCommand {
-            insert_len: end - next_emit,
-            copy_len: 0,
-            distance: 0,
-        });
+        commands.push(FragmentCommand::new(end - next_emit, 0, 0));
     }
     commands
 }
@@ -640,38 +639,34 @@ fn emit_fragment_metablock(
     // the distance symbol and both extras. The final insert-only command
     // uses the insert-command form (its phantom copy never executes; the
     // metablock length ends the stream first).
-    enum WireCommand {
-        Tail(InsertCommand),
-        Copy(ExplicitCommand),
-    }
-
+    // Both positions and lengths fit in the 24-bit fragment window.
     struct Encoded {
-        insert_start: usize,
-        insert_len: usize,
-        command: WireCommand,
+        insert_start: u32,
+        insert_len: u32,
+        command: ExplicitCommand,
         distance: Option<DistanceCode>,
     }
 
     let mut encoded = Vec::with_capacity(commands.len() + 1);
     let mut cursor = start;
     for command in commands {
+        let insert_len = command.insert_len as usize;
+        let copy_len = command.copy_len as usize;
+        let backward = command.distance as usize;
         let insert_start = cursor;
-        debug_assert!(insert_start + command.insert_len <= end);
-        for &byte in &fragment[insert_start..insert_start + command.insert_len] {
+        debug_assert!(insert_start + insert_len <= end);
+        for &byte in &fragment[insert_start..insert_start + insert_len] {
             literal_frequencies[usize::from(byte)] += 1;
         }
 
-        let (wire, distance) = if command.copy_len == 0 {
-            let insert = InsertCommand::for_length(command.insert_len);
+        let (wire, distance) = if copy_len == 0 {
+            let insert = ExplicitCommand::for_tail(insert_len);
             command_frequencies[usize::from(insert.symbol)] += 1;
-            (WireCommand::Tail(insert), None)
+            (insert, None)
         } else {
-            let raw_code = ring.compute_code(command.distance, max_distance);
-            let copy = ExplicitCommand::for_insert_and_copy_code(
-                command.insert_len,
-                command.copy_len,
-                raw_code == 0,
-            );
+            let raw_code = ring.compute_code(backward, max_distance);
+            let copy =
+                ExplicitCommand::for_insert_and_copy_code(insert_len, copy_len, raw_code == 0);
             command_frequencies[usize::from(copy.symbol)] += 1;
             let distance = copy.requires_distance().then(|| {
                 let code = DistanceCode::for_code(raw_code, 0, 0);
@@ -681,19 +676,19 @@ fn emit_fragment_metablock(
             // The decoder updates its ring for every distance code except
             // short code 0; mirror that exactly.
             if raw_code != 0 {
-                ring.push(command.distance);
+                ring.push(backward);
             }
-            (WireCommand::Copy(copy), distance)
+            (copy, distance)
         };
 
         encoded.push(Encoded {
-            insert_start,
+            insert_start: insert_start as u32,
             insert_len: command.insert_len,
             command: wire,
             distance,
         });
 
-        cursor += command.insert_len + command.copy_len;
+        cursor += insert_len + copy_len;
     }
     debug_assert_eq!(cursor, end);
 
@@ -727,20 +722,10 @@ fn emit_fragment_metablock(
     }
 
     for item in &encoded {
-        match &item.command {
-            WireCommand::Tail(insert) => {
-                let (extra, bits) = insert.packed_extra();
-                command_code.write_symbol_extra(writer, insert.symbol, extra, bits);
-            }
-            WireCommand::Copy(copy) => {
-                let (extra, bits) = copy.packed_extra();
-                command_code.write_symbol_extra(writer, copy.symbol, extra, bits);
-            }
-        }
-        literal_code.write_literals(
-            writer,
-            &fragment[item.insert_start..item.insert_start + item.insert_len],
-        );
+        let (extra, bits) = item.command.packed_extra();
+        command_code.write_symbol_extra(writer, item.command.symbol, extra, bits);
+        let start = item.insert_start as usize;
+        literal_code.write_literals(writer, &fragment[start..start + item.insert_len as usize]);
         if let Some(distance) = item.distance {
             let (extra, bits) = distance.packed_extra();
             distance_code.write_symbol_extra(writer, distance.symbol, extra, bits);

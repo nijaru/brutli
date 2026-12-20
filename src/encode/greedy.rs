@@ -11,7 +11,7 @@ use block_split::{
 use crate::decode::context::LiteralContextMode;
 
 use super::bit_writer::BitWriter;
-use super::command::{ExplicitCommand, InsertCommand};
+use super::command::ExplicitCommand;
 use super::distance::{DistanceCode, RecentDistances, alphabet_size};
 use super::match_finder::{MatchCommand, MatchFinder};
 use super::optimal;
@@ -140,7 +140,7 @@ struct EncodingBundle {
     commands: Vec<MatchCommand>,
     extra_bits: usize,
     tail_start: usize,
-    tail_command: Option<InsertCommand>,
+    tail_command: Option<ExplicitCommand>,
     distance_alphabet: u16,
     literal_code: PrefixEncoding,
     command_code: PrefixEncoding,
@@ -293,7 +293,7 @@ fn build_bundle(
     let tail_command = if tail_length == 0 {
         None
     } else {
-        let command = InsertCommand::for_length(tail_length);
+        let command = ExplicitCommand::for_tail(tail_length);
         extra_bits += usize::from(command.extra_bit_count());
         increment_frequency(&mut command_frequencies, usize::from(command.symbol));
         if let Some(splitter) = command_splitter.as_mut() {

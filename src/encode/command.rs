@@ -9,53 +9,12 @@ struct LengthCode {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct InsertCommand {
-    pub(super) symbol: u16,
-    insert_extra: u32,
-    copy_extra: u32,
-    insert_bits: u8,
-    copy_bits: u8,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct ExplicitCommand {
     pub(super) symbol: u16,
     insert_extra: u32,
     copy_extra: u32,
     insert_bits: u8,
     copy_bits: u8,
-}
-
-impl InsertCommand {
-    #[inline(always)]
-    pub(super) fn for_length(length: usize) -> Self {
-        let insert = INSERT.encode(length);
-        let copy = COPY.encode(4);
-        let symbol = combine_length_codes(insert.code, copy.code, false);
-        Self {
-            symbol,
-            insert_extra: insert.extra,
-            copy_extra: copy.extra,
-            insert_bits: insert.extra_bits,
-            copy_bits: copy.extra_bits,
-        }
-    }
-
-    pub(super) const fn extra_bit_count(self) -> u8 {
-        self.insert_bits + self.copy_bits
-    }
-
-    pub(super) fn packed_extra(self) -> (u64, u8) {
-        let bits = self.insert_bits + self.copy_bits;
-        debug_assert!(bits <= 48);
-        let extra = u64::from(self.insert_extra) | (u64::from(self.copy_extra) << self.insert_bits);
-        (extra, bits)
-    }
-
-    pub(super) fn write_extra(self, writer: &mut BitWriter) {
-        let (extra, bits) = self.packed_extra();
-        writer.write_bits(extra, bits);
-    }
 }
 
 const COMMAND_CODE_COUNT: usize = 24;
@@ -116,6 +75,12 @@ fn packed_command(insert_code: u8, copy_code: usize, use_last_distance: bool) ->
 }
 
 impl ExplicitCommand {
+    // A tail still needs a copy code, but the block ends before its
+    // phantom four-byte copy or distance is decoded.
+    pub(super) fn for_tail(length: usize) -> Self {
+        Self::for_lengths(length, 4)
+    }
+
     pub(super) fn for_lengths(insert_length: usize, copy_length: usize) -> Self {
         Self::for_insert_and_copy_code(insert_length, copy_length, false)
     }
@@ -227,7 +192,7 @@ const fn combine_length_codes(insert_code: u8, copy_code: u8, use_last_distance:
 
 #[cfg(test)]
 mod tests {
-    use super::{ExplicitCommand, InsertCommand};
+    use super::ExplicitCommand;
     use crate::encode::bit_writer::BitWriter;
 
     #[test]
@@ -248,14 +213,14 @@ mod tests {
 
     #[test]
     fn insert_commands_match_reference_length_combination() {
-        assert_eq!(InsertCommand::for_length(5).symbol, 170);
-        assert_eq!(InsertCommand::for_length(10).symbol, 258);
-        assert_eq!(InsertCommand::for_length(130).symbol, 450);
+        assert_eq!(ExplicitCommand::for_tail(5).symbol, 170);
+        assert_eq!(ExplicitCommand::for_tail(10).symbol, 258);
+        assert_eq!(ExplicitCommand::for_tail(130).symbol, 450);
     }
 
     #[test]
     fn writes_insert_extra_bits() {
-        let command = InsertCommand::for_length(147);
+        let command = ExplicitCommand::for_tail(147);
 
         let mut writer = BitWriter::default();
         command.write_extra(&mut writer);
