@@ -155,6 +155,26 @@ It records reference revisions. Its encoder baseline is a fixed historical
 commit, **not** the previous revision. For a regression check, run the same
 harness on both revisions and compare matching cases.
 
+On Linux or macOS, [the comparison script](scripts/compare/run.py) builds
+this working tree and a baseline from `git archive`. It needs Python 3.10+,
+`rustc`, Git, `tar` and the `brotli` CLI. The optional Go comparison also
+needs Go and a local checkout of `github.com/nijaru/brotli`.
+
+```sh
+# All generated fixtures and qualities against a previous Brutli revision
+python3 scripts/compare/run.py --ref HEAD~1 > comparison.csv
+# Specific qualities and files against the Go checkout's committed HEAD
+python3 scripts/compare/run.py --go ../brotli -q 3 -q 8 benches/fixtures/real/cars.json
+```
+
+Each CSV row compares one file, quality and operation. Ratios are working
+tree divided by baseline. Inspect first-call and repeated timings separately:
+a fresh output buffer does not prevent internal pooling. `reset` reuses a
+Brutli encoder and destination, or passes a reusable destination to Go.
+Times exclude process startup. Peak RSS covers the whole child process.
+The script takes medians over three rounds, verifies encoded output with
+the CLI and feeds both decoders the same CLI stream.
+
 | Benchmark | What it measures |
 | --- | --- |
 | `encode` | Size and throughput at qualities 1 and 5; fresh vs. reset encoders at quality 9 |
