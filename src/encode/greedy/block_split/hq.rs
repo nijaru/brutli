@@ -155,43 +155,31 @@ fn find_blocks<T: Symbol>(
     for (index, histogram) in histograms.iter().enumerate() {
         log_totals[index] = fast_log2(histogram.iter().sum::<usize>(), table);
     }
-    for symbol in 0..alphabet_size {
-        let row = &mut insert_cost[symbol * count..(symbol + 1) * count];
-        for (index, cost) in row.iter_mut().enumerate() {
+    // Pad to whole switch-mask bytes. Padded lanes cannot win, even
+    // when the live histogram count shrinks between refinement passes.
+    let stride = count.next_multiple_of(8);
+    for (symbol, row) in insert_cost
+        .chunks_exact_mut(stride)
+        .take(alphabet_size)
+        .enumerate()
+    {
+        row[count..].fill(f64::INFINITY);
+        for (index, cost) in row[..count].iter_mut().enumerate() {
             *cost = log_totals[index] - bit_cost(histograms[index][symbol], table);
         }
     }
-    let costs = &mut costs[..count];
+    let costs = &mut costs[..stride];
     costs.fill(0.0);
     for (byte_index, (&symbol, slot)) in data.iter().zip(switch_signal.iter_mut()).enumerate() {
-        let row = &insert_cost[symbol.index() * count..(symbol.index() + 1) * count];
-        let mut minimum = f64::INFINITY;
-        let mut best = 0_u8;
-        for (index, (cost, &add)) in costs.iter_mut().zip(row).enumerate() {
-            let value = *cost + add;
-            *cost = value;
-            if value < minimum {
-                minimum = value;
-                best = index as u8;
-            }
-        }
+        let row = &insert_cost[symbol.index() * stride..(symbol.index() + 1) * stride];
+        let (minimum, best) = add_costs(costs, row);
         let switch = if byte_index < PROLOGUE_LENGTH {
             switch_cost * (MAX_BLOCK_SWITCH_COST_BIAS + PROLOGUE_SLOPE * byte_index as f64)
         } else {
             switch_cost
         };
-        let mut signal = 0_u128;
-        for (index, cost) in costs.iter_mut().enumerate() {
-            let value = *cost - minimum;
-            if value >= switch {
-                *cost = switch;
-                signal |= 1_u128 << index;
-            } else {
-                *cost = value;
-            }
-        }
         block_ids[byte_index] = best;
-        *slot = signal;
+        *slot = normalize_costs(costs, minimum, switch);
     }
     let mut block_count = 1_usize;
     let mut byte_index = data.len() - 1;
@@ -207,6 +195,50 @@ fn find_blocks<T: Symbol>(
         block_ids[byte_index] = current_id;
     }
     block_count
+}
+
+// Four independent minima break the loop-carried dependency. Comparing
+// the original indices on ties preserves the scalar scan's first winner.
+#[inline(always)]
+fn add_costs(costs: &mut [f64], row: &[f64]) -> (f64, u8) {
+    let mut minima = [f64::INFINITY; 4];
+    let mut indices = [0usize; 4];
+    let (chunks, _) = costs.as_chunks_mut::<4>();
+    let (adds, _) = row.as_chunks::<4>();
+    for (i, (chunk, add)) in chunks.iter_mut().zip(adds).enumerate() {
+        for lane in 0..4 {
+            let value = chunk[lane] + add[lane];
+            chunk[lane] = value;
+            if value < minima[lane] {
+                minima[lane] = value;
+                indices[lane] = 4 * i + lane;
+            }
+        }
+    }
+    let mut best = (minima[0], indices[0]);
+    for lane in 1..4 {
+        let candidate = (minima[lane], indices[lane]);
+        if candidate < best {
+            best = candidate;
+        }
+    }
+    (best.0, best.1 as u8)
+}
+
+#[inline(always)]
+fn normalize_costs(costs: &mut [f64], minimum: f64, switch: f64) -> u128 {
+    let mut signal = 0;
+    let (chunks, _) = costs.as_chunks_mut::<8>();
+    for (i, chunk) in chunks.iter_mut().enumerate() {
+        let mut mask = 0u8;
+        for (lane, cost) in chunk.iter_mut().enumerate() {
+            let value = *cost - minimum;
+            mask |= u8::from(value >= switch) << lane;
+            *cost = if value >= switch { switch } else { value };
+        }
+        signal |= u128::from(mask) << (i * 8);
+    }
+    signal
 }
 
 fn remap_block_ids(block_ids: &mut [u8], count: usize) -> usize {
@@ -365,8 +397,9 @@ pub(crate) fn split_symbols_variants<T: Symbol>(
     let mut histograms = initial_entropy_codes(data, parameters.stride, alphabet_size, count);
     refine_entropy_codes(data, parameters.stride, &mut histograms);
     let mut block_ids = vec![0_u8; data.len()];
-    let mut insert_cost = vec![0.0_f64; alphabet_size * count];
-    let mut costs = vec![0.0_f64; count];
+    let stride = count.next_multiple_of(8);
+    let mut insert_cost = vec![0.0_f64; alphabet_size * stride];
+    let mut costs = vec![0.0_f64; stride];
     let mut switch_signal = vec![0_u128; data.len()];
     let mut num_blocks = 0_usize;
     let iterations = if quality < 11 { 3 } else { 10 };
@@ -401,6 +434,39 @@ pub(crate) fn split_symbols_variants<T: Symbol>(
 #[cfg(test)]
 mod tests {
     use super::{Kind, split_symbols};
+
+    #[test]
+    fn padded_search_matches_scalar_costs_and_ties() {
+        for count in 2usize..=128 {
+            let width = count.next_multiple_of(8);
+            let mut costs = vec![0.0; width];
+            let mut reference = costs.clone();
+            for step in 0..12 {
+                let mut row = vec![f64::INFINITY; width];
+                for (i, value) in row[..count].iter_mut().enumerate() {
+                    *value = ((i * 5 + step) % 7) as f64;
+                }
+                let mut best = (f64::INFINITY, 0);
+                for (i, cost) in reference.iter_mut().enumerate() {
+                    *cost += row[i];
+                    if *cost < best.0 {
+                        best = (*cost, i as u8);
+                    }
+                }
+                assert_eq!(super::add_costs(&mut costs, &row), best);
+                let mut mask = 0u128;
+                for (i, cost) in reference.iter_mut().enumerate() {
+                    *cost -= best.0;
+                    if *cost >= 3.0 {
+                        *cost = 3.0;
+                        mask |= 1 << i;
+                    }
+                }
+                assert_eq!(super::normalize_costs(&mut costs, best.0, 3.0), mask);
+                assert_eq!(costs, reference);
+            }
+        }
+    }
 
     fn symbol_types_lengths(split: &super::BlockSplit) -> Vec<(usize, usize)> {
         split
