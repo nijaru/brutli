@@ -337,6 +337,18 @@ fn huffman_code_lengths_into(frequencies: &[usize], max_code_bits: usize, length
     debug_assert!(active_count <= 1_usize << max_code_bits);
     debug_assert!(active_count * 2 - 1 < usize::from(LEAF_SENTINEL));
 
+    // If even the lightest pair outweighs every leaf, Huffman merges
+    // a complete level before touching its parents. The same strict
+    // ratio holds at each subsequent level, so every byte costs 8 bits.
+    if active_count == 256 && frequencies.len() == 256 {
+        let min = *frequencies.iter().min().unwrap();
+        let max = *frequencies.iter().max().unwrap();
+        if max < 2 * min {
+            lengths.fill(8);
+            return;
+        }
+    }
+
     if active_count == 1 {
         let symbol = frequencies
             .iter()
@@ -947,6 +959,19 @@ mod tests {
             write_simple_symbol(&mut writer, index, 3);
         }
         assert_eq!(writer.finish(), [0b0001_1010]);
+    }
+
+    #[test]
+    fn near_uniform_byte_lengths_match_full_tree_construction() {
+        for peak in [199, 200, 201, 500] {
+            let mut counts = [100; 257];
+            counts[0] = peak;
+            // An unused symbol forces the general tree builder.
+            counts[256] = 0;
+            let full = super::huffman_code_lengths(&counts);
+            let bytes = super::huffman_code_lengths(&counts[..256]);
+            assert_eq!(bytes, &full[..256]);
+        }
     }
 
     #[test]
