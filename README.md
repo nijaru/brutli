@@ -4,17 +4,17 @@ Brutli compresses and decompresses [Brotli (RFC 7932)](https://www.rfc-editor.or
 streams in native Rust. It requires Rust 1.98 or newer and `std`, with no
 runtime dependencies or C library.
 
-**Experimental and unpublished.** The API may change. Brutli isn't ready for
+**Experimental.** The API may change. Brutli isn't ready for
 production use. It doesn't implement RFC 9841 or aim for source compatibility
 with `rust-brotli`.
 
 ## Quick start
 
-Add the Git dependency to `Cargo.toml`:
+Add the dependency to `Cargo.toml`:
 
 ```toml
 [dependencies]
-brutli = { git = "https://github.com/nijaru/brutli" }
+brutli = "0.0.1"
 ```
 
 For a complete buffer, `decompress` requires an output limit in bytes. It

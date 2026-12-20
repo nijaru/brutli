@@ -9,7 +9,7 @@ repository = "https://github.com/nijaru/brutli"
 readme = "README.md"
 keywords = ["brotli", "compression", "decompression", "codec"]
 categories = ["compression", "encoding"]
-publish = false
+publish = ["crates-io"]
 include = [
     "/src/**",
     "/tests/**",

@@ -106,6 +106,5 @@ corpora out of the package unless redistribution rights are clear.
   RUSTDOCFLAGS='-D warnings' cargo doc --locked --no-deps --all-features
   ```
 
-Publication is disabled in `Cargo.toml`. Before publishing, update the README
-installation instructions and repeat package verification on the exact
-release revision.
+Before publishing to crates.io, check the README installation instructions
+and repeat package verification on the exact release revision.
