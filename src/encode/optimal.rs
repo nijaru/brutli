@@ -229,9 +229,32 @@ fn push_recent(words: [u32; 3], distance: u32) -> [u32; 3] {
     ]
 }
 
+const SHORT_COPY_LIMIT: usize = 64;
+const EXPLICIT_ROWS: usize = crate::lengths::INSERT_BASE.len();
+const IMPLICIT_ROWS: usize = 8;
+
+// For lengths through 64 the copy code is always below 16. The first
+// eight insert codes can therefore omit the distance for the entire row.
+// Prices depend on the current pass, not on the path to a match.
+const _: () = assert!(SHORT_COPY_LIMIT < crate::lengths::COPY_BASE[16]);
+type CopyPrices = [[i64; SHORT_COPY_LIMIT + 1]; EXPLICIT_ROWS + IMPLICIT_ROWS];
+
+fn copy_prices(commands: &[i64]) -> CopyPrices {
+    std::array::from_fn(|row| {
+        let insert = InsertEncoding::new(crate::lengths::INSERT_BASE[row % EXPLICIT_ROWS]);
+        let mut prices = [0; SHORT_COPY_LIMIT + 1];
+        for (length, price) in prices.iter_mut().enumerate().skip(2) {
+            let (symbol, extra) = insert.command(length, row >= EXPLICIT_ROWS);
+            *price = commands[usize::from(symbol)] + BIT * i64::from(extra);
+        }
+        prices
+    })
+}
+
 struct Search<'a> {
     config: EncoderConfig,
     costs: &'a Costs,
+    copy_prices: CopyPrices,
     input: &'a [u8],
     base: usize,
     length: usize,
@@ -399,15 +422,17 @@ impl Search<'_> {
         );
         let distance_cost = self.costs.distances[usize::from(dist.symbol)]
             + BIT * i64::from(dist.extra_bit_count());
+        let implicit = code == 0 && insert.code() < IMPLICIT_ROWS;
+        let row = insert.code() + if implicit { EXPLICIT_ROWS } else { 0 };
+        let prices = &self.copy_prices[row];
+        let base = base_cost + base_literal + if implicit { 0 } else { distance_cost };
+        #[expect(
+            clippy::needless_range_loop,
+            reason = "indexing both prices and nodes is faster on ARM64 and x86-64"
+        )]
         for length in min_length..=max_length {
-            let (symbol, extra_bits) = insert.command(length, code == 0);
             let end = pos + length;
-            let mut cost =
-                base_cost + self.costs.commands[usize::from(symbol)] + BIT * i64::from(extra_bits)
-                    - (self.literal_prefix_at(end) - base_literal);
-            if symbol >= 128 {
-                cost += distance_cost;
-            }
+            let cost = base + prices[length] - self.literal_prefix_at(end);
             if cost >= self.nodes[end].cost {
                 continue;
             }
@@ -502,6 +527,7 @@ pub(super) fn parse(
     let mut search = Search {
         config,
         costs,
+        copy_prices: copy_prices(&costs.commands),
         nodes: Vec::new(),
         input,
         base: 0,
@@ -563,7 +589,8 @@ pub(super) fn parse(
                 for distance in recent.into_iter().chain(offsets).take(probes) {
                     if distance == 0
                         || distance > backward
-                        || input[absolute - distance] != input[absolute]
+                        || input[absolute - distance..absolute - distance + 2]
+                            != input[absolute..absolute + 2]
                     {
                         continue;
                     }
@@ -583,7 +610,7 @@ pub(super) fn parse(
                     let code = cache.compute_code(m.distance, backward);
                     // Only LZ copies can stop early. A dictionary transform
                     // must emit the full transformed word, even at the tail.
-                    if m.length_code == 0 && m.length <= 64 {
+                    if m.length_code == 0 && m.length <= SHORT_COPY_LIMIT {
                         search.consider_lengths(from, insert_encoding, pos, m, code, min_length);
                     } else {
                         search.consider(from, insert_encoding, pos, m, code);
@@ -604,6 +631,24 @@ pub(super) fn parse(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn short_copy_rows_match_wire_prices() {
+        let commands: [i64; 704] = std::array::from_fn(|i| (i * 31) as i64);
+        let prices = copy_prices(&commands);
+        for length in crate::lengths::INSERT_BASE {
+            let insert = InsertEncoding::new(length);
+            for last in [false, true] {
+                let implicit = last && insert.code() < IMPLICIT_ROWS;
+                let row = insert.code() + if implicit { EXPLICIT_ROWS } else { 0 };
+                for (len, &price) in prices[row].iter().enumerate().skip(2) {
+                    let (symbol, bits) = insert.command(len, last);
+                    assert_eq!(symbol < 128, implicit);
+                    assert_eq!(price, commands[usize::from(symbol)] + BIT * i64::from(bits));
+                }
+            }
+        }
+    }
 
     #[test]
     fn node_packing_roundtrips_lz_and_dictionary_fields() {
@@ -691,6 +736,7 @@ mod tests {
         let mut search = Search {
             config,
             costs: &costs,
+            copy_prices: copy_prices(&costs.commands),
             input: &input,
             base: 0,
             length: input.len(),

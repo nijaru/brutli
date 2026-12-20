@@ -16,7 +16,7 @@ pub(super) enum Discovery<'a> {
     },
     Replay {
         counts: std::slice::Iter<'a, u8>,
-        entries: &'a [u64],
+        entries: std::slice::Iter<'a, u32>,
         decoded: Vec<TreeMatch>,
     },
 }
@@ -33,15 +33,23 @@ impl<'a> Discovery<'a> {
             debug_assert!(matches!(pass, Pass::Refine));
             return Self::Replay {
                 counts: saved.counts.iter(),
-                entries: &saved.entries,
+                entries: saved.entries.iter(),
                 decoded: Vec::new(),
             };
         }
-        // Only single-horizon q11 chunks can record. Larger chunks keep
-        // streaming discovery rather than retaining matches across horizons.
-        if config.quality() == 11 && matches!(pass, Pass::Initial) && input.len() - start <= HORIZON
+        // Replay follows the same horizon boundaries as discovery.
+        if config.quality() == 11
+            && matches!(pass, Pass::Initial)
+            && input.len() - start <= MAX_INPUT
         {
-            *cache = Some(MatchCache::default());
+            let length = input.len() - start;
+            *cache = Some(MatchCache {
+                counts: Vec::with_capacity(length),
+                // Estimate two words per byte. Starting at a power of two
+                // keeps geometric growth within the hard word budget.
+                entries: Vec::with_capacity((2 * length).next_power_of_two().min(MAX_ENTRIES)),
+                extension: Vec::new(),
+            });
         }
         let window = config.max_backward_distance();
         let mut tree = HashTree::new(config.window_bits(), input.len());
@@ -115,27 +123,36 @@ impl<'a> Discovery<'a> {
                 decoded,
             } => {
                 let count = *counts.next().expect("one row per search position");
-                let (row, rest) = entries.split_at(usize::from(count));
-                *entries = rest;
                 decoded.clear();
-                decoded.extend(row.iter().map(|&bits| TreeMatch {
-                    distance: (bits >> 32) as usize,
-                    length: (bits as u32 >> 5) as usize,
-                    length_code: (bits & 31) as usize,
-                }));
+                for _ in 0..count {
+                    let &word = entries.next().expect("recorded match");
+                    let distance = (word >> 6) as usize;
+                    let length = (word & 63) as usize;
+                    decoded.push(if length != 0 {
+                        TreeMatch::lz77(distance, length)
+                    } else {
+                        let &extra = entries.next().expect("extended match");
+                        TreeMatch {
+                            distance,
+                            length: (extra >> 5) as usize,
+                            length_code: (extra & 31) as usize,
+                        }
+                    });
+                }
                 decoded
             }
         }
     }
 }
 
-// Limit the packed payload to 4 MiB, plus one count byte per visited position.
-const MAX_ENTRIES: usize = (4 << 20) / size_of::<u64>();
+// At most 8 MiB of matches plus one count byte per visited position.
+const MAX_INPUT: usize = 4 * HORIZON;
+const MAX_ENTRIES: usize = (8 << 20) / size_of::<u32>();
 
 #[derive(Default)]
 pub(in crate::encode) struct MatchCache {
     counts: Vec<u8>,
-    entries: Vec<u64>,
+    entries: Vec<u32>,
     extension: Vec<TreeMatch>,
 }
 
@@ -178,19 +195,23 @@ impl MatchCache {
             }
         }
         let count = short.len() + self.extension.len() + rest.len();
-        if self.entries.len() + count > MAX_ENTRIES {
+        if self.entries.len() + 2 * count > MAX_ENTRIES {
             return false;
         }
         self.counts
             .push(u8::try_from(count).expect("bounded tree depth and dictionary lengths"));
         for m in short.iter().chain(&self.extension).chain(rest) {
-            // Distances fit in 32 bits, lengths in 27, dictionary codes in 5.
-            debug_assert!(
-                m.distance <= u32::MAX as usize && m.length < 1 << 27 && m.length_code < 32
-            );
-            self.entries.push(
-                ((m.distance as u64) << 32) | ((m.length as u64) << 5) | m.length_code as u64,
-            );
+            // Distance codes fit in 26 bits.
+            // Length zero escapes to a second word for long or transformed copies.
+            debug_assert!(m.distance < 1 << 26 && m.length < 1 << 27 && m.length_code < 32);
+            let distance = (m.distance as u32) << 6;
+            if m.length_code == 0 && m.length < 64 {
+                self.entries.push(distance | m.length as u32);
+            } else {
+                self.entries.push(distance);
+                self.entries
+                    .push(((m.length as u32) << 5) | m.length_code as u32);
+            }
         }
         true
     }
@@ -209,19 +230,22 @@ mod tests {
     ) -> Vec<(usize, Vec<TreeMatch>)> {
         let mut discovery = Discovery::new(input, start, config, pass, saved);
         let mut rows = Vec::new();
-        let mut pos = start;
         let window = config.max_backward_distance();
-        while pos + 2 <= input.len() {
-            let matches = discovery.find(
-                input,
-                pos,
-                input.len() - pos,
-                pos.min(window),
-                config.max_distance(),
-            );
-            rows.push((pos, matches.to_vec()));
-            let longest = matches.last().map_or(0, |m| m.length);
-            pos += discovery.advance(input, pos, longest, window);
+        for base in (start..input.len()).step_by(HORIZON) {
+            let end = (base + HORIZON).min(input.len());
+            let mut pos = base;
+            while pos + 2 <= end {
+                let matches = discovery.find(
+                    input,
+                    pos,
+                    end - pos,
+                    pos.min(window),
+                    config.max_distance(),
+                );
+                rows.push((pos, matches.to_vec()));
+                let longest = matches.last().map_or(0, |m| m.length);
+                pos += discovery.advance(input, pos, longest, window);
+            }
         }
         rows
     }
@@ -259,9 +283,28 @@ mod tests {
     }
 
     #[test]
+    fn replay_preserves_extended_matches_across_horizons() {
+        let config = EncoderConfig::new(22, 11, crate::EncoderMode::Generic).unwrap();
+        let mut input = vec![b'x'; HORIZON - 7];
+        // A period within the narrow scan keeps both passes' skip points identical.
+        input.extend_from_slice(&b"compression".repeat(300));
+        let mut cache = None;
+        walk(&input, 0, config, Pass::Initial, &mut cache);
+        assert!(cache.is_some());
+        let fresh = walk(&input, 0, config, Pass::Refine, &mut None);
+        assert!(fresh.iter().any(|(pos, _)| *pos == HORIZON));
+        assert!(
+            fresh
+                .iter()
+                .any(|(_, row)| row.iter().any(|m| m.length >= 64))
+        );
+        assert_eq!(walk(&input, 0, config, Pass::Refine, &mut cache), fresh);
+    }
+
+    #[test]
     fn keeps_large_inputs_and_over_budget_searches_uncached() {
         let config = EncoderConfig::new(10, 11, crate::EncoderMode::Generic).unwrap();
-        let input = vec![b'a'; HORIZON + 1];
+        let input = vec![b'a'; MAX_INPUT + 1];
         let mut cache = None;
         walk(&input, 0, config, Pass::Initial, &mut cache);
         assert!(cache.is_none());

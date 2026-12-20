@@ -88,6 +88,10 @@ pub(super) struct InsertEncoding {
 }
 
 impl InsertEncoding {
+    pub(super) fn code(self) -> usize {
+        usize::from(self.code)
+    }
+
     #[inline(always)]
     pub(super) fn new(length: usize) -> Self {
         Self {
