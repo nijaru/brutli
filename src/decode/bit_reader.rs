@@ -10,9 +10,9 @@ pub(super) struct BitReader {
 
 // Keep long insert runs in the command-local reader. The input budget below
 // reserves the worst-case prefix width for every literal, so larger values
-// also reserve more tail bytes for the slower staged fallback. 64 captures
-// the long-run wins on text and binary streams without hurting small streams.
-pub(super) const MAX_BULK_LITERALS: usize = 64;
+// also reserve more tail bytes for the slower staged fallback. 96 keeps
+// typical encoded hash and integrity strings inside the command loop.
+pub(super) const MAX_BULK_LITERALS: usize = 96;
 
 // One insert/copy code and two extras, literals, then distance and extra.
 // Before each refill, bytes advanced * 8 is less than bits consumed plus
@@ -52,6 +52,34 @@ impl<'a> BulkReader<'a> {
         self.word >>= n;
         self.bits -= u32::from(n);
         (symbol, second)
+    }
+
+    #[inline(never)]
+    pub(super) fn decode_quads(
+        &mut self,
+        table: super::prefix_code::FullTable<'_>,
+        width: u8,
+        dst: &mut [u8],
+    ) {
+        let count = 4 * u32::from(width);
+        let (chunks, rest) = dst.as_chunks_mut::<4>();
+        for chunk in chunks {
+            if self.bits < count {
+                self.refill();
+            }
+            if let Some(bytes) = table.literal_quad(self.word, width) {
+                *chunk = bytes;
+                self.bits -= count;
+                self.word >>= count;
+            } else {
+                for byte in chunk {
+                    *byte = self.table_symbol(table).0 as u8;
+                }
+            }
+        }
+        for byte in rest {
+            *byte = self.table_symbol(table).0 as u8;
+        }
     }
 
     pub(super) fn has_command(&self) -> bool {

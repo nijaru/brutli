@@ -40,6 +40,35 @@ enum Phase {
     Done,
 }
 
+enum Destination<'a> {
+    Caller(&'a mut [u8]),
+    Owned {
+        bytes: &'a mut Vec<u8>,
+        limit: usize,
+    },
+}
+
+impl Destination<'_> {
+    // Bound speculative growth even for a large declared block.
+    const STEP: usize = 128 * 1024;
+
+    fn grow(&mut self, start: usize, length: usize) {
+        if let Self::Owned { bytes, limit } = self {
+            let end = start.saturating_add(length.min(Self::STEP)).min(*limit);
+            if end > bytes.len() {
+                bytes.resize(end, 0);
+            }
+        }
+    }
+
+    fn bytes(&mut self) -> &mut [u8] {
+        match self {
+            Self::Caller(bytes) => bytes,
+            Self::Owned { bytes, .. } => bytes,
+        }
+    }
+}
+
 impl Default for Decoder {
     fn default() -> Self {
         Self::with_max_window_bits(super::RFC7932_MAX_WINDOW_BITS)
@@ -64,7 +93,7 @@ impl Decoder {
         input: &[u8],
         output: &mut [u8],
     ) -> Result<Progress, DecodeError> {
-        let result = self.run(input, output, 0, |_, _, _| {})?;
+        let result = self.run(input, &mut Destination::Caller(output), 0)?;
         if let Some(history) = &mut self.history {
             history.commit(&output[..result.produced], result.status == Status::Done);
         }
@@ -77,35 +106,30 @@ impl Decoder {
         output: &mut Vec<u8>,
         limit: usize,
     ) -> Result<Progress, DecodeError> {
-        // The prefix stays available for back-references, so no ring commit
-        // is needed. Bound speculative growth even for a large declared block.
-        const STEP: usize = 128 * 1024;
-        let grow = |out: &mut Vec<u8>, start: usize, length: usize| {
-            let end = start.saturating_add(length.min(STEP)).min(limit);
-            if end > out.len() {
-                out.resize(end, 0);
-            }
+        // The result prefix stays available for back-references.
+        let mut destination = Destination::Owned {
+            bytes: output,
+            limit,
         };
         let mut consumed = 0;
         let mut produced = 0;
         loop {
-            let result = self.run(&input[consumed..], output, produced, grow)?;
+            let result = self.run(&input[consumed..], &mut destination, produced)?;
             consumed += result.consumed;
             produced = result.produced;
             if result.status != Status::NeedOutput || produced == limit {
                 output.truncate(produced);
                 return Ok(Progress { consumed, ..result });
             }
-            grow(output, produced, STEP);
+            destination.grow(produced, Destination::STEP);
         }
     }
 
-    fn run<B: AsMut<[u8]> + ?Sized>(
+    fn run(
         &mut self,
         input: &[u8],
-        output: &mut B,
+        output: &mut Destination<'_>,
         mut output_cursor: usize,
-        prepare: impl Fn(&mut B, usize, usize),
     ) -> Result<Progress, DecodeError> {
         let mut input_cursor = 0;
 
@@ -127,7 +151,10 @@ impl Decoder {
                             max_window_bits: self.max_window_bits,
                         });
                     }
-                    self.history = Some(History::new(window_bits));
+                    self.history = Some(match output {
+                        Destination::Caller(_) => History::new(window_bits),
+                        Destination::Owned { .. } => History::for_owned_output(window_bits),
+                    });
                     self.phase = Phase::MetaBlockHeader;
                 }
                 Phase::MetaBlockHeader => {
@@ -142,7 +169,7 @@ impl Decoder {
                     if let MetaBlockKind::Compressed { length }
                     | MetaBlockKind::Uncompressed { length } = header.kind
                     {
-                        prepare(output, output_cursor, length);
+                        output.grow(output_cursor, length);
                     }
                     self.phase = match header.kind {
                         MetaBlockKind::End => Phase::Done,
@@ -169,7 +196,7 @@ impl Decoder {
                             input,
                             &mut input_cursor,
                             Output {
-                                bytes: output.as_mut(),
+                                bytes: output.bytes(),
                                 start: output_cursor,
                                 history: self
                                     .history
@@ -197,7 +224,7 @@ impl Decoder {
                     }
                 }
                 Phase::Uncompressed { remaining } => {
-                    let output = output.as_mut();
+                    let output = output.bytes();
                     if remaining == 0 {
                         self.phase = Phase::MetaBlockHeader;
                         continue;

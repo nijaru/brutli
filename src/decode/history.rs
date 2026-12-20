@@ -37,6 +37,7 @@ pub(super) struct Output<'a> {
 #[derive(Debug)]
 pub(super) struct History {
     buffer: Vec<u8>,
+    allow_overcopy: bool,
     ring_size: usize,
     ring_mask: usize,
     window_size: usize,
@@ -51,12 +52,20 @@ impl History {
         let ring_size = 1_usize << window_bits;
         Self {
             buffer: Vec::new(),
+            allow_overcopy: false,
             ring_size,
             ring_mask: ring_size - 1,
             window_size: ring_size - 16,
             write: 0,
             previous: 0,
             second_previous: 0,
+        }
+    }
+
+    pub(super) fn for_owned_output(window_bits: u8) -> Self {
+        Self {
+            allow_overcopy: true,
+            ..Self::new(window_bits)
         }
     }
 
@@ -147,9 +156,19 @@ impl History {
             .len()
             .checked_sub(start)
             .expect("copy starts within output");
-        // A single masked word avoids a variable-length memmove for short
-        // matches. The load may overlap the store, but every selected byte
-        // must already exist in one contiguous source before we write.
+        // Only the one-shot decoder owns the suffix. A full word may
+        // overlap the destination, but the first count bytes come from
+        // the produced prefix. Spare bytes are overwritten or truncated.
+        if self.allow_overcopy
+            && count <= 16
+            && distance >= count
+            && remaining >= 16
+            && distance <= start
+        {
+            output.copy_within(start - distance..start - distance + 16, start);
+            return Ok(count);
+        }
+        // Mask short stores to preserve a streaming caller's suffix.
         if count <= 8 && distance >= count && distance <= start && remaining >= 8 {
             // SAFETY: source `[start-distance, start-distance+count)` precedes
             // destination `[start, start+8)` in `output`, and both 8-byte
@@ -391,6 +410,15 @@ mod tests {
                 assert_eq!(&output[start..start + count], expected.as_slice());
                 assert!(output[start + count..].iter().all(|&byte| byte == 0xee));
                 assert_eq!(&output[..start], prefix.as_slice());
+
+                output[start..].fill(0xee);
+                let owned = History::for_owned_output(10);
+                assert_eq!(
+                    owned.copy_at(&mut output, start, distance, count),
+                    Ok(count)
+                );
+                assert_eq!(&output[..start], prefix.as_slice());
+                assert_eq!(&output[start..start + count], expected.as_slice());
             }
         }
     }

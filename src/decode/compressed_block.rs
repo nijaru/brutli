@@ -618,9 +618,15 @@ impl<'a> LiteralBlock<'a> {
         mut bits: BulkReader<'b>,
         table: super::prefix_code::FullTable<'_>,
     ) -> BulkReader<'b> {
-        decode_chunks4!(output, byte, {
-            *byte = bits.table_symbol(table).0 as u8;
-        });
+        if output.len() >= 32
+            && let Some(width) = table.common_width()
+        {
+            bits.decode_quads(table, width, output);
+        } else {
+            decode_chunks4!(output, byte, {
+                *byte = bits.table_symbol(table).0 as u8;
+            });
+        }
         bits
     }
 
@@ -945,7 +951,12 @@ mod tests {
 
     #[test]
     fn uniform_literal_maps_take_the_single_tree_path() {
-        let input: [u8; 2048] = std::array::from_fn(|i| (i * 73 + i / 5) as u8);
+        let mut input: [u8; 2048] = std::array::from_fn(|i| (i * 73 + i / 5) as u8);
+        // Force a secondary lookup in a mostly six-bit literal tree.
+        input[3..5].fill(0xff);
+        let mut skewed = vec![6; 63];
+        skewed.extend(7..=14);
+        skewed.extend([15, 15]);
         let mut full_lengths = [8_u8; 256];
         full_lengths[0] = 7;
         full_lengths[254] = 9;
@@ -955,6 +966,7 @@ mod tests {
             PrefixCode::from_code_lengths(&[7; 128]).unwrap(),
             PrefixCode::single(243),
             PrefixCode::from_code_lengths(&full_lengths).unwrap(),
+            PrefixCode::from_code_lengths(&skewed).unwrap(),
         ];
         for mode_bits in 0..4 {
             let mode = super::LiteralContextMode::from_bits(mode_bits);
@@ -970,6 +982,9 @@ mod tests {
                     map: &map,
                     trees: &tagged,
                 };
+                if index == trees.len() - 1 {
+                    assert_eq!(tree.full_table().unwrap().common_width(), Some(6));
+                }
                 let mut expected = [0_u8; 256];
                 let mut reader = BitReader::default();
                 let mut cursor = 0;

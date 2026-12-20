@@ -263,15 +263,42 @@ impl<'a> FullTable<'a> {
     }
 
     #[inline(always)]
+    fn root(self, key: usize) -> Entry {
+        // SAFETY: both table constructors fill all 512 root slots. The
+        // masked index stays in the root and the borrow keeps it alive.
+        unsafe { *self.entries.add(key & FULL_ROOT_MASK) }
+    }
+
+    /// Canonical codes of the shortest width occupy consecutive prefixes
+    /// starting at zero. Wire key 111 starts the last eighth of that range.
+    /// Only speculate when more than 7/8 of prefixes have the same width.
+    #[inline(always)]
+    pub(super) fn common_width(self) -> Option<u8> {
+        let width = self.root(0).bits();
+        ((3..=8).contains(&width) && self.root(7).bits() == width).then_some(width)
+    }
+
+    #[inline(always)]
+    pub(super) fn literal_quad(self, word: u64, width: u8) -> Option<[u8; 4]> {
+        // Independent lookups avoid waiting for the previous code length.
+        // Branches have width zero. Reject the whole group on any mismatch.
+        let entries = [0, 1, 2, 3].map(|i| self.root((word >> (i * width)) as usize));
+        let [a, b, c, d] = entries;
+        if (a.bits() == width) & (b.bits() == width) & (c.bits() == width) & (d.bits() == width) {
+            Some(entries.map(|entry| entry.value() as u8))
+        } else {
+            None
+        }
+    }
+
+    #[inline(always)]
     pub(super) fn lookup(self, key: usize) -> (u16, u8, u8) {
-        // SAFETY: both table constructors fill all 512 root slots. Only
-        // from_symbols creates branches, allocating mask + 1 entries at
-        // each branch offset. The borrow keeps both levels alive.
-        let mut entry = unsafe { *self.entries.add(key & FULL_ROOT_MASK) };
+        let mut entry = self.root(key);
         if entry.is_branch() {
             let index =
                 usize::from(entry.value()) + ((key >> ROOT_BITS) & usize::from(entry.mask()));
-            // SAFETY: the masked suffix selects a slot in that branch.
+            // SAFETY: from_symbols allocates mask + 1 entries at each
+            // branch offset. The masked suffix selects one of those slots.
             entry = unsafe { *self.entries.add(index) };
         }
         (entry.value(), entry.bits(), entry.second_bits())
