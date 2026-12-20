@@ -110,6 +110,7 @@ impl MatchFinder {
         debug_assert_eq!(self.position, input_start);
         debug_assert!(input_start <= input.len());
         self.position = input.len();
+        self.hasher.prepare_rows(input.len() - input_start);
 
         match self.quality {
             2 => self.parse_chunk_typed::<17, 2, 4, true, 4, 0, 4>(input, input_start),
@@ -309,6 +310,7 @@ struct QualityFiveHasher {
     buckets: Box<[MaybeUninit<u32>]>,
     // Q9 starts with short rows and promotes hot keys to full rings.
     starts: Vec<u32>,
+    next_short: usize,
     next_ring: usize,
     dictionary: DictionarySearch,
     block_bits: u32,
@@ -341,18 +343,18 @@ impl QualityFiveHasher {
         // A 256-position ring per hash spreads even the first few writes
         // over 32 MiB. Pack infrequent keys together so fresh encoders
         // don't have to fault in the entire table for a short input.
-        let starts: Vec<u32> = if block_bits == Self::DEEP_BITS {
-            (0..bucket_count)
-                .map(|key| (key * Self::INLINE_SLOTS) as u32)
-                .collect()
+        // Reserve offset zero for keys that have never been visited.
+        let (starts, next_short) = if block_bits == Self::DEEP_BITS {
+            (vec![0; bucket_count], 1)
         } else {
-            Vec::new()
+            (Vec::new(), 0)
         };
-        let next_ring = starts.len() * Self::INLINE_SLOTS;
+        let next_ring = next_short + starts.len() * Self::INLINE_SLOTS;
         Self {
             counts: vec![0; bucket_count],
             buckets: Box::<[u32]>::new_uninit_slice(next_ring + bucket_count * block_size),
             starts,
+            next_short,
             next_ring,
             dictionary: DictionarySearch::default(),
             block_bits,
@@ -379,17 +381,33 @@ impl QualityFiveHasher {
         }
     }
 
+    fn prepare_rows(&mut self, length: usize) {
+        // For small inputs, assign short rows in visit order to touch only
+        // a few pages. For a full table's worth of input, initialize in
+        // bulk instead. Never reassign rows after compaction or reset.
+        if self.next_short == 1 && length >= self.starts.len() {
+            for (key, start) in self.starts.iter_mut().enumerate() {
+                *start = (1 + key * Self::INLINE_SLOTS) as u32;
+            }
+            self.next_short += self.starts.len() * Self::INLINE_SLOTS;
+        }
+    }
+
     #[inline(always)]
     fn prepare_row<const BLOCK_BITS: u32>(&mut self, key: usize, count: u16) -> usize {
         if BLOCK_BITS != Self::DEEP_BITS {
             return key << BLOCK_BITS;
         }
         let start = self.starts[key] as usize;
+        if start == 0 {
+            let short = self.next_short;
+            self.next_short += Self::INLINE_SLOTS;
+            self.starts[key] = short as u32;
+            return short;
+        }
         // Promotion survives reset and u16 count wrap. Each key can
         // claim at most one ring, so the preallocated tail always fits.
-        if usize::from(count) == Self::INLINE_SLOTS
-            && start < self.starts.len() * Self::INLINE_SLOTS
-        {
+        if usize::from(count) == Self::INLINE_SLOTS && start < self.next_short {
             let ring = self.next_ring;
             self.buckets
                 .copy_within(start..start + Self::INLINE_SLOTS, ring);
@@ -728,6 +746,24 @@ mod tests {
         MatchFinder::new(
             EncoderConfig::new(DEFAULT_WINDOW_BITS, 5, crate::EncoderMode::Generic).unwrap(),
         )
+    }
+
+    #[test]
+    fn short_rows_are_disjoint_across_input_sizes() {
+        for length in [100, 1 << 16] {
+            let mut hasher = QualityFiveHasher::new(9);
+            hasher.prepare_rows(length);
+            let last = hasher.starts.len() - 1;
+            hasher.store_key::<8>(last, 17);
+            let start = hasher.starts[last] as usize;
+            assert_eq!(start, if length == 100 { 1 } else { 1 + last * 8 });
+            hasher.prepare_rows(1 << 16);
+            for key in 0..last {
+                hasher.store_key::<8>(key, key);
+            }
+            assert_eq!(hasher.next_short, hasher.next_ring);
+            assert_eq!(hasher.bucket_position(hasher.starts[last] as usize), 17);
+        }
     }
 
     #[test]
