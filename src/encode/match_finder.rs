@@ -114,7 +114,7 @@ impl MatchFinder {
 
         match self.quality {
             2 => self.parse_chunk_typed::<17, 2, 4, true, 4, 0, 4>(input, input_start),
-            3..=4 => self.parse_chunk_typed::<17, 3, 4, true, 8, 0, 0>(input, input_start),
+            3..=4 => self.parse_chunk_typed::<17, 3, 4, true, 8, 1, 0>(input, input_start),
             5 | 10 | 11 => self.parse_chunk_typed::<15, 4, 4, false, 16, 4, 0>(input, input_start),
             6 => self.parse_chunk_typed::<15, 5, 4, false, 32, 4, 0>(input, input_start),
             7 => self.parse_chunk_typed::<15, 6, 10, false, 64, 4, 0>(input, input_start),
@@ -185,24 +185,40 @@ impl MatchFinder {
                 let mut delayed = 0_usize;
                 while delayed < MAX_LAZY_DELAYS {
                     let next_position = position + 1;
-                    let next = self
-                        .hasher
-                        .find_longest_match::<
-                    BUCKET_BITS,
-                    BLOCK_BITS,
-                    NUM_LAST_DISTANCES,
-                    HASH5,
-                    SEARCH_DEPTH,
-                >(
+                    let recent = self.recent_distances.values();
+                    let max_backward = next_position.min(self.limits.max_backward);
+                    let next = if HASH5 {
+                        // At Q3–4, a changed byte can hide a long match at
+                        // the last distance. Probe it without another bucket
+                        // search or dictionary lookup.
+                        let distance = recent[0];
+                        if distance == result.distance || distance > max_backward {
+                            break;
+                        }
+                        let length = match_length(
                             input,
-                            self.recent_distances.values(),
+                            next_position - distance,
                             next_position,
                             end - next_position,
-                            SearchLimits {
-                                max_backward: next_position.min(self.limits.max_backward),
-                                ..self.limits
-                            },
                         );
+                        if length < 2 {
+                            break;
+                        }
+                        SearchResult {
+                            length,
+                            length_code: length,
+                            distance,
+                            score: score_using_last_distance(length),
+                        }
+                    } else {
+                        self.hasher.find_longest_match::<BUCKET_BITS, BLOCK_BITS, NUM_LAST_DISTANCES, HASH5, SEARCH_DEPTH>(
+                            input,
+                            recent,
+                            next_position,
+                            end - next_position,
+                            SearchLimits { max_backward, ..self.limits },
+                        )
+                    };
                     if next.score >= result.score + LAZY_SCORE_DELTA {
                         position = next_position;
                         insert_length += 1;
@@ -308,7 +324,7 @@ struct SearchLimits {
 struct QualityFiveHasher {
     counts: Vec<u16>,
     buckets: Box<[MaybeUninit<u32>]>,
-    // Q9 starts with short rows and promotes hot keys to full rings.
+    // Q8–9 start with short rows and promote hot keys to full rings.
     starts: Vec<u32>,
     next_short: usize,
     next_ring: usize,
@@ -318,7 +334,7 @@ struct QualityFiveHasher {
 }
 
 impl QualityFiveHasher {
-    const DEEP_BITS: u32 = 8;
+    const MIN_DEEP_BITS: u32 = 7;
     const INLINE_SLOTS: usize = 8;
 
     fn new(quality: u8) -> Self {
@@ -328,7 +344,7 @@ impl QualityFiveHasher {
             6 => 5,
             7 => 6,
             8 => 7,
-            9 => Self::DEEP_BITS,
+            9 => 8,
             2 => 2,
             3..=4 => 3,
             _ => DEFAULT_BLOCK_BITS,
@@ -340,11 +356,11 @@ impl QualityFiveHasher {
         };
         let block_size = 1_usize << block_bits;
         let bucket_count = 1_usize << bucket_bits;
-        // A 256-position ring per hash spreads even the first few writes
-        // over 32 MiB. Pack infrequent keys together so fresh encoders
+        // A 128- or 256-position ring per hash spreads the first writes
+        // over 16–32 MiB. Pack infrequent keys together so fresh encoders
         // don't have to fault in the entire table for a short input.
         // Reserve offset zero for keys that have never been visited.
-        let (starts, next_short) = if block_bits == Self::DEEP_BITS {
+        let (starts, next_short) = if block_bits >= Self::MIN_DEEP_BITS {
             (vec![0; bucket_count], 1)
         } else {
             (Vec::new(), 0)
@@ -395,7 +411,7 @@ impl QualityFiveHasher {
 
     #[inline(always)]
     fn prepare_row<const BLOCK_BITS: u32>(&mut self, key: usize, count: u16) -> usize {
-        if BLOCK_BITS != Self::DEEP_BITS {
+        if BLOCK_BITS < Self::MIN_DEEP_BITS {
             return key << BLOCK_BITS;
         }
         let start = self.starts[key] as usize;
@@ -749,6 +765,24 @@ mod tests {
     }
 
     #[test]
+    fn quick_parser_delays_a_short_hit_for_the_last_distance() {
+        // The first XabcX offers a five-byte copy at offset 10. One
+        // literal later, the initial distance of four reaches the end.
+        let input = b"XabcXz!abcXabcXabcXabcXabcXabcX";
+        for quality in [3, 4] {
+            let config =
+                EncoderConfig::new(DEFAULT_WINDOW_BITS, quality, crate::EncoderMode::Generic)
+                    .unwrap();
+            let parse = MatchFinder::new(config).parse_chunk(input, 0);
+            assert_eq!(parse.commands.len(), 1);
+            let cmd = parse.commands[0];
+            assert_eq!(cmd.insert_length, 11);
+            assert_eq!(cmd.distance_code, 0);
+            assert_eq!(cmd.copy_length_code as usize, input.len() - 11);
+        }
+    }
+
+    #[test]
     fn short_rows_are_disjoint_across_input_sizes() {
         for length in [100, 1 << 16] {
             let mut hasher = QualityFiveHasher::new(9);
@@ -768,17 +802,22 @@ mod tests {
 
     #[test]
     fn deep_rows_survive_promotion_compaction_and_reuse() {
-        let mut hasher = QualityFiveHasher::new(9);
+        check_deep_rows::<7>(8);
+        check_deep_rows::<8>(9);
+    }
+
+    fn check_deep_rows<const BITS: u32>(quality: u8) {
+        let mut hasher = QualityFiveHasher::new(quality);
         let first_ring = hasher.next_ring;
         for pos in 0..9 {
-            hasher.store_key::<8>(0, pos + 100);
+            hasher.store_key::<BITS>(0, pos + 100);
             if pos < 8 {
-                hasher.store_key::<8>(1, pos + 200);
+                hasher.store_key::<BITS>(1, pos + 200);
             }
         }
         assert_eq!(hasher.starts[0] as usize, first_ring);
         hasher.remap_positions(100);
-        hasher.store_key::<8>(1, 108);
+        hasher.store_key::<BITS>(1, 108);
         for key in 0..2 {
             let start = hasher.starts[key] as usize;
             for slot in 0..9 {
@@ -788,7 +827,7 @@ mod tests {
         let next = hasher.next_ring;
         hasher.counts.fill(0);
         for pos in 0..=usize::from(u16::MAX) + 9 {
-            hasher.store_key::<8>(0, pos);
+            hasher.store_key::<BITS>(0, pos);
         }
         assert_eq!(hasher.next_ring, next);
         assert_eq!(hasher.bucket_position(first_ring + 8), 65536 + 8);

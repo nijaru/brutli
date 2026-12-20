@@ -138,7 +138,11 @@ impl EncoderConfig {
     }
 
     pub(super) const fn max_lazy_delays(self) -> usize {
-        if self.quality >= 5 { 4 } else { 0 }
+        match self.quality {
+            0..=2 => 0,
+            3..=4 => 1,
+            _ => 4,
+        }
     }
 
     /// Distance code parameters chosen for the configured mode, matching the
