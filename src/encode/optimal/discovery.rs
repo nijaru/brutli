@@ -145,8 +145,9 @@ impl<'a> Discovery<'a> {
     }
 }
 
-// At most 8 MiB of matches plus one count byte per visited position.
-const MAX_INPUT: usize = 4 * HORIZON;
+// Repetitive chunks can cover many horizons with few visited positions.
+// Bound counts separately (2 MiB) without growing the 8 MiB match budget.
+const MAX_INPUT: usize = 8 * HORIZON;
 const MAX_ENTRIES: usize = (8 << 20) / size_of::<u32>();
 
 #[derive(Default)]
@@ -285,14 +286,14 @@ mod tests {
     #[test]
     fn replay_preserves_extended_matches_across_horizons() {
         let config = EncoderConfig::new(22, 11, crate::EncoderMode::Generic).unwrap();
-        let mut input = vec![b'x'; HORIZON - 7];
+        let mut input = vec![b'x'; MAX_INPUT - HORIZON - 7];
         // A period within the narrow scan keeps both passes' skip points identical.
         input.extend_from_slice(&b"compression".repeat(300));
         let mut cache = None;
         walk(&input, 0, config, Pass::Initial, &mut cache);
         assert!(cache.is_some());
         let fresh = walk(&input, 0, config, Pass::Refine, &mut None);
-        assert!(fresh.iter().any(|(pos, _)| *pos == HORIZON));
+        assert!(fresh.iter().any(|(pos, _)| *pos == MAX_INPUT - HORIZON));
         assert!(
             fresh
                 .iter()
