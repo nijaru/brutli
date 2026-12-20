@@ -307,12 +307,18 @@ struct SearchLimits {
 struct QualityFiveHasher {
     counts: Vec<u16>,
     buckets: Box<[MaybeUninit<u32>]>,
+    // Q9 starts with short rows and promotes hot keys to full rings.
+    starts: Vec<u32>,
+    next_ring: usize,
     dictionary: DictionarySearch,
     block_bits: u32,
     block_size: usize,
 }
 
 impl QualityFiveHasher {
+    const DEEP_BITS: u32 = 8;
+    const INLINE_SLOTS: usize = 8;
+
     fn new(quality: u8) -> Self {
         // Ring slots match the search depth; qualities 2..=4 hash five bytes
         // like upstream's quick hashers.
@@ -320,7 +326,7 @@ impl QualityFiveHasher {
             6 => 5,
             7 => 6,
             8 => 7,
-            9 => 8,
+            9 => Self::DEEP_BITS,
             2 => 2,
             3..=4 => 3,
             _ => DEFAULT_BLOCK_BITS,
@@ -332,9 +338,22 @@ impl QualityFiveHasher {
         };
         let block_size = 1_usize << block_bits;
         let bucket_count = 1_usize << bucket_bits;
+        // A 256-position ring per hash spreads even the first few writes
+        // over 32 MiB. Pack infrequent keys together so fresh encoders
+        // don't have to fault in the entire table for a short input.
+        let starts: Vec<u32> = if block_bits == Self::DEEP_BITS {
+            (0..bucket_count)
+                .map(|key| (key * Self::INLINE_SLOTS) as u32)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let next_ring = starts.len() * Self::INLINE_SLOTS;
         Self {
             counts: vec![0; bucket_count],
-            buckets: Box::<[u32]>::new_uninit_slice(bucket_count * block_size),
+            buckets: Box::<[u32]>::new_uninit_slice(next_ring + bucket_count * block_size),
+            starts,
+            next_ring,
             dictionary: DictionarySearch::default(),
             block_bits,
             block_size,
@@ -361,12 +380,33 @@ impl QualityFiveHasher {
     }
 
     #[inline(always)]
+    fn prepare_row<const BLOCK_BITS: u32>(&mut self, key: usize, count: u16) -> usize {
+        if BLOCK_BITS != Self::DEEP_BITS {
+            return key << BLOCK_BITS;
+        }
+        let start = self.starts[key] as usize;
+        // Promotion survives reset and u16 count wrap. Each key can
+        // claim at most one ring, so the preallocated tail always fits.
+        if usize::from(count) == Self::INLINE_SLOTS
+            && start < self.starts.len() * Self::INLINE_SLOTS
+        {
+            let ring = self.next_ring;
+            self.buckets
+                .copy_within(start..start + Self::INLINE_SLOTS, ring);
+            self.starts[key] = ring as u32;
+            self.next_ring += self.block_size;
+            ring
+        } else {
+            start
+        }
+    }
+
+    #[inline(always)]
     fn store_key<const BLOCK_BITS: u32>(&mut self, key: usize, position: usize) {
         let count = self.count_at(key);
         let block_mask = (1_usize << BLOCK_BITS) - 1;
-        let offset = (key << BLOCK_BITS) + (usize::from(count) & block_mask);
-        // SAFETY: offset is key << BLOCK_BITS plus a block-mask slot index.
-        unsafe { self.buckets.get_unchecked_mut(offset) }.write(position as u32);
+        let start = self.prepare_row::<BLOCK_BITS>(key, count);
+        self.buckets[start + (usize::from(count) & block_mask)].write(position as u32);
         self.increment_count(key, count);
     }
 
@@ -419,8 +459,8 @@ impl QualityFiveHasher {
         // Each count increment follows a write to the corresponding ring slot,
         // so every reachable slot has been initialized. If the u16 count wraps,
         // all ring slots have necessarily been written many times already.
-        // `offset` derives from the configured hash width and block mask, so
-        // it is always within the bucket allocation.
+        // prepare_row copies every initialized slot before the ninth
+        // write and assigns disjoint in-bounds rings to promoted keys.
         unsafe { *self.buckets.get_unchecked(offset).assume_init_ref() as usize }
     }
 
@@ -441,8 +481,13 @@ impl QualityFiveHasher {
     fn remap_positions(&mut self, dropped: usize) {
         for key in 0..self.counts.len() {
             let initialized = usize::from(self.counts[key]).min(self.block_size);
+            let start = if self.starts.is_empty() {
+                key << self.block_bits
+            } else {
+                self.starts[key] as usize
+            };
             for slot in 0..initialized {
-                let offset = (key << self.block_bits) + slot;
+                let offset = start + slot;
                 // SAFETY: `initialized` is min(count, BLOCK_SIZE), and every
                 // slot below that bound has been written by `store` (the ring
                 // wraps only after all BLOCK_SIZE slots are initialized).
@@ -478,7 +523,7 @@ impl QualityFiveHasher {
         let key = self.hash::<BUCKET_BITS, HASH5>(input, position);
         let count = self.count_at(key);
         let usize_count = usize::from(count);
-        let bucket_start = key << BLOCK_BITS;
+        let bucket_start = self.prepare_row::<BLOCK_BITS>(key, count);
         let mut best_length = 0_usize;
         let mut best_score = MIN_SCORE;
         let mut best_distance = 0_usize;
@@ -587,8 +632,7 @@ impl QualityFiveHasher {
         }
 
         let offset = bucket_start + (usize_count & block_mask);
-        // SAFETY: offset is key << 4 plus a 4-bit slot index, in bounds.
-        unsafe { self.buckets.get_unchecked_mut(offset) }.write(position as u32);
+        self.buckets[offset].write(position as u32);
         self.increment_count(key, count);
 
         let mut result = SearchResult {
@@ -684,6 +728,34 @@ mod tests {
         MatchFinder::new(
             EncoderConfig::new(DEFAULT_WINDOW_BITS, 5, crate::EncoderMode::Generic).unwrap(),
         )
+    }
+
+    #[test]
+    fn deep_rows_survive_promotion_compaction_and_reuse() {
+        let mut hasher = QualityFiveHasher::new(9);
+        let first_ring = hasher.next_ring;
+        for pos in 0..9 {
+            hasher.store_key::<8>(0, pos + 100);
+            if pos < 8 {
+                hasher.store_key::<8>(1, pos + 200);
+            }
+        }
+        assert_eq!(hasher.starts[0] as usize, first_ring);
+        hasher.remap_positions(100);
+        hasher.store_key::<8>(1, 108);
+        for key in 0..2 {
+            let start = hasher.starts[key] as usize;
+            for slot in 0..9 {
+                assert_eq!(hasher.bucket_position(start + slot), key * 100 + slot);
+            }
+        }
+        let next = hasher.next_ring;
+        hasher.counts.fill(0);
+        for pos in 0..=usize::from(u16::MAX) + 9 {
+            hasher.store_key::<8>(0, pos);
+        }
+        assert_eq!(hasher.next_ring, next);
+        assert_eq!(hasher.bucket_position(first_ring + 8), 65536 + 8);
     }
 
     #[test]
